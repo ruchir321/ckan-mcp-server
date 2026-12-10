@@ -1,186 +1,33 @@
 # CKAN MCP Server
 
-Connect ChatGPT to CKAN open data portals so you can find datasets, inspect their
-fields, query records, and answer follow-up questions using linked source documents.
-The included Toronto Open Data skill guides that workflow for City of Toronto data.
-The server is read-only: it does not create, update, or delete portal data.
+[![CI](https://github.com/ruchir321/ckan-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/ruchir321/ckan-mcp-server/actions/workflows/ci.yml)
+![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue)
+![FastMCP 3.4+](https://img.shields.io/badge/FastMCP-3.4%2B-0b7285)
+![110 offline tests](https://img.shields.io/badge/tests-110%20offline%20passing-2f9e44)
+[![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-orange)](LICENSE)
 
-## Add it to ChatGPT
+Read-only Model Context Protocol (MCP) server for CKAN open-data portals, pairing a lean 8-tool core with a separate Toronto Open Data Agent Skill ([`skills/toronto-open-data/SKILL.md`](skills/toronto-open-data/SKILL.md)).
+Awarded **Honorable Mention (Innovation)** at the Toronto Open Data Awards and demonstrated live to the City of Toronto Open Data Team.
+Read the architecture and engineering case study at [ruchir321.github.io/projects/ckan-mcp-server](https://ruchir321.github.io/projects/ckan-mcp-server/).
 
-Once you have this repository locally, follow the steps below to connect it to
-ChatGPT. You need ChatGPT developer-mode access; packaging the Toronto workflow
-also needs ChatGPT Work with Plugin Creator available in the desktop app.
-This repository provides the server, skill, and setup helpers, without a hosted
-endpoint or credentials. You create your own connection and plugin; there is
-no ready-made plugin to install from this repository.
+```mermaid
+flowchart LR
+    Client["MCP Client + SKILL.md<br/>(Claude, Cursor, ChatGPT)"] --> Tools["8 Default Read-Only Tools<br/>(FastMCP 3.4+ / stdio or HTTP)"]
+    Tools --> CKAN["CKAN Action API<br/>(package_search, package_show, datastore_search)"]
+    Tools --> Crawler["SSRF-Safe Crawler + Pure-Python Okapi BM25<br/>(HTML/PDF extraction, cited passages)"]
+```
 
-### 1. Prepare the local server
+## 60-second quick start
 
-Install Python 3.13 or higher and [`uv`](https://docs.astral.sh/uv/), then run this
-from the repository root:
+Prerequisites: Python 3.13+ and [`uv`](https://docs.astral.sh/uv/).
+
+1. Clone and install locked dependencies:
 
 ```bash
 uv sync --all-extras --frozen
 ```
 
-This creates the virtual environment used by the tunnel helper. Toronto public
-data needs no CKAN API key. See [server configuration](#configuration) if you
-want to use a different portal.
-
-### 2. Make the server reachable from ChatGPT
-
-For a local server, use a dedicated
-[Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels).
-Create it in Platform tunnel settings, associate it with your ChatGPT workspace,
-and obtain a runtime API key and the `tunnel-client` binary. Tunnel permissions
-and ChatGPT developer-mode access are separate prerequisites.
-
-Follow the [Linux private tunnel setup](#user-operated-private-tunnel-handoff-linux)
-below. The helper launches this server over stdio and keeps credentials in private,
-Git-ignored files. Choose the connection method and authorize credential and
-workspace access before starting. Keep the tunnel running while using ChatGPT.
-If you already operate an HTTPS Streamable HTTP endpoint, you can connect that instead;
-review the [transport and access guidance](#development-and-transport-validation).
-
-### 3. Add the connection in ChatGPT
-
-Enable Developer mode in **Settings → Security and login**, then open the
-ChatGPT Plugins page and select **+**. For the private route, choose **Tunnel**
-under Connection and select your dedicated CKAN tunnel. For a hosted server,
-supply its MCP URL and connection details. Finish registration and test that
-ChatGPT can discover the server's tools.
-
-If your tunnel is missing, check its workspace association and your Tunnels
-Read + Use permission. Menu labels and feature availability can vary by account;
-follow the linked official documentation if your interface differs.
-
-### 4. Add the Toronto workflow with Plugin Creator
-
-After registration, copy the connection's technical ID from its browser URL
-(the ID starts with `plugin_asdk_app`). In ChatGPT Work, invoke `@plugin-creator`
-and ask it to bundle that connection with
-[`skills/toronto-open-data/`](skills/toronto-open-data/SKILL.md).
-For example, replace the placeholder below with your actual connection ID and
-provide access to this repository's skill folder:
-
-> @plugin-creator Create a Toronto Open Data plugin using my registered MCP
-> connection CONNECTION_ID and this repository's Toronto skill. Include a
-> personal marketplace entry for testing.
-
-Review the generated connection mapping, install from your local source in the
-Plugins Directory, and test in a new chat. See the
-[official packaging workflow](https://developers.openai.com/plugins/build/plugins)
-for details. This creates a plugin for your own testing; public directory
-submission is a separate process.
-
-### 5. Try it in a chat
-
-With the connection available, try:
-
-- “Find Toronto apartment building evaluation datasets and show me their fields.”
-- “Preview a resource, then filter records by an exact field value.”
-- “Read the documentation linked to this dataset and cite the source for your answer.”
-
-The server can query records when a resource uses CKAN DataStore. Other resources
-return metadata in previews. Document answers depend on the sources linked from
-the dataset; ask ChatGPT to cite those sources and say when they do not cover a
-question. See [available tools](#available-tools) for the full capabilities.
-
-The connection and packaging steps above were checked against official OpenAI
-documentation on 2026-10-01. They do not establish that setup has succeeded in
-your account; verify discovery and a real tool call after connecting.
-
-## Server and developer reference
-
-The sections below cover other MCP clients, configuration, tools, validation,
-and deployment. ChatGPT setup above does not require a Codex session or editing
-client configuration JSON.
-
-### Reusing the server with other portals
-
-The **MCP server is portal-agnostic** — point `CKAN_URL` at any CKAN instance and the tools work.
-Portal-specific *domain knowledge* (which datasets matter, how to chain searches, the grounding
-discipline for citing source documents) lives separately in an **Agent Skill**, keeping the
-server lean and reusable. The reference Skill ships in this repo:
-[`skills/toronto-open-data/`](skills/toronto-open-data/SKILL.md) for the City of Toronto Open Data
-portal. Install it in your client’s supported skills location, or bundle it using Plugin Creator
-(see the ChatGPT setup above). Author similar skills for other portals while reusing the same server.
-
-## Requirements and installation
-
-Python 3.13 or higher and [`uv`](https://docs.astral.sh/uv/) are required. This project uses `uv` for dependency management. `uv` will automatically create and manage a virtual environment for you.
-
-1.  Install `uv`:
-    ```bash
-    curl -LsSf https://astral.sh/uv/install.sh | sh
-    ```
-2.  Sync dependencies (this creates the `.venv` folder):
-    ```bash
-    uv sync --all-extras --frozen
-    ```
-
-## Configuration
-
-Set the following environment variables:
-
--   `CKAN_URL`: The base URL of your CKAN portal (e.g. `https://demo.ckan.org`)
--   `CKAN_API_KEY`: (Optional) A CKAN API key for reading protected datasets; not needed for Toronto public data
--   `CKAN_DOC_ALLOWED_HOSTS`: (Optional) Comma-separated allowlist of hosts the document tools may fetch. By default only public http(s) hosts are allowed and private/loopback/link-local addresses are blocked (SSRF protection); set this to restrict fetches to specific hosts.
--   `CKAN_EXPOSE_ALL_TOOLS`: (Optional) Set to `1` to register the lower-value list/health endpoints in addition to the default lean tool set.
-
-Example:
-
-```bash
-export CKAN_URL="https://demo.ckan.org"
-```
-
-The server reads the process environment only; it does not implicitly load dotenv files.
-
-## Running the server in other environments
-
-### Running the server directly
-
-```bash
-CKAN_URL=https://ckan0.cf.opendata.inter.prod-toronto.ca uv run --frozen ckan-mcp-server
-```
-
-### Using Docker
-
-```bash
-# Build the image
-docker build -t ckan-mcp-server .
-
-# Run with environment variables
-docker run --rm -i -e CKAN_URL="https://demo.ckan.org" ckan-mcp-server
-```
-
-### Using Docker Compose
-
-```bash
-# Run an interactive stdio instance (only when an existing instance is not running)
-CKAN_URL=https://demo.ckan.org docker compose --profile stdio run --rm ckan-mcp-server-stdio
-```
-
-## Optional IDE and desktop client integration
-
-To use this server with a coding agent IDE (like Cursor, Windsurf, or others supporting MCP), you need to configure it as an MCP server.
-
-### General Configuration
-
-Most IDEs allow you to configure MCP servers in a JSON file or settings UI. Use the following command:
-
--   **Command**: `uv`
--   **Args**:
-    -   `run`
-    -   `--directory`
-    -   `/absolute/path/to/ckan-mcp-server`
-    -   `ckan-mcp-server`
--   **Environment Variables**:
-    -   `CKAN_URL`: `https://ckan0.cf.opendata.inter.prod-toronto.ca` (or your target CKAN instance)
-
-### Example: Claude Desktop / Generic Config
-
-Point `uv` at the project directory so it uses the locked environment.
+2. Add the server to Claude Desktop, Cursor, or any MCP client JSON config (no CKAN API key is needed for public Toronto Open Data):
 
 ```json
 {
@@ -201,64 +48,165 @@ Point `uv` at the project directory so it uses the locked environment.
 }
 ```
 
-### Optional Codex packaging
+3. Verify the offline test suite (110 tests, zero network calls):
 
-If you prefer to create the plugin in Codex, invoke `$plugin-creator` with the
-registered connection ID and the Toronto skill folder. Follow the same
-[packaging workflow](https://developers.openai.com/plugins/build/plugins) and
-review the generated mapping before installation.
+```bash
+uv run --frozen pytest
+```
 
-## Available Tools
+Using ChatGPT Developer Mode with an OpenAI Secure MCP Tunnel or a Linux systemd user service? Follow [docs/chatgpt-tunnel.md](docs/chatgpt-tunnel.md).
 
-By default the server exposes a lean set of **8 high-value tools** (below). The lower-value
-list/health endpoints are hidden to keep the advertised tool surface — and its per-turn context
-cost — small. Set `CKAN_EXPOSE_ALL_TOOLS=1` to register the additional endpoints as well.
+## Worked 4-step example (RentSafeTO + bylaw grounding)
+
+The trace below shows a real session against the City of Toronto CKAN portal (`https://ckan0.cf.opendata.inter.prod-toronto.ca`), moving from dataset discovery to exact DataStore filtering and a verbatim bylaw citation.
+
+### 1. Discover the dataset
+
+```text
+ckan_package_search(q="apartment building evaluation", rows=3)
+```
+
+Returns trimmed package summaries (notes capped at 300 characters) including `apartment-building-evaluation` (*Apartment Building Evaluation*) and its authoritative `information_url` on `toronto.ca`.
+
+### 2. Inspect schema and DataStore resource ID
+
+```text
+ckan_dataset_schema(id="apartment-building-evaluation")
+```
+
+Returns active DataStore resource `244f7a02-da5c-425b-b55f-fbdd133dd732` with exact field names and types (`SITE ADDRESS`, `PROPERTY TYPE`, `WARDNAME`, `CURRENT BUILDING EVAL SCORE`, `YEAR BUILT`, `YEAR EVALUATED`).
+
+### 3. Query records with exact `filters` (and why `q` alone misses matches)
+
+On this Toronto resource, running full-text search `q="PRIVATE Spadina-Fort York"` returns **0 matches**, because `q` queries the portal's full-text index across tokenized text. Using exact `filters` with schema column names and projecting selected `fields` returns all 52 matching records:
+
+```text
+ckan_datastore_search(
+  resource_id="244f7a02-da5c-425b-b55f-fbdd133dd732",
+  filters={"PROPERTY TYPE": "PRIVATE", "WARDNAME": "Spadina-Fort York"},
+  fields=["_id", "SITE ADDRESS", "WARDNAME", "PROPERTY TYPE", "CURRENT BUILDING EVAL SCORE"],
+  limit=3
+)
+```
+
+Observed response excerpt (`total: 52`, 3 projected rows):
+
+```json
+{
+  "total": 52,
+  "records": [
+    { "_id": 377, "SITE ADDRESS": "450 FRONT ST W", "WARDNAME": "Spadina-Fort York", "PROPERTY TYPE": "PRIVATE", "CURRENT BUILDING EVAL SCORE": "100" },
+    { "_id": 264, "SITE ADDRESS": "1100 KING ST W", "WARDNAME": "Spadina-Fort York", "PROPERTY TYPE": "PRIVATE", "CURRENT BUILDING EVAL SCORE": "100" },
+    { "_id": 2747, "SITE ADDRESS": "15 SOLIDARITY WAY", "WARDNAME": "Spadina-Fort York", "PROPERTY TYPE": "PRIVATE", "CURRENT BUILDING EVAL SCORE": "100" }
+  ]
+}
+```
+
+### 4. Ground bylaw and audit rules in cited source documents
+
+```text
+ckan_search_dataset_docs(
+  dataset_id="apartment-building-evaluation",
+  query="building audit 50 percent evaluation score",
+  k=3
+)
+```
+
+The crawler follows the dataset's `information_url` across in-scope public `toronto.ca` pages, indexes sections with the built-in pure-Python Okapi BM25 scorer, and returns verbatim citable passages such as:
+
+> **Upcoming Building Audit Dates**
+> "The City of Toronto will notify the building owner of any upcoming building audits. This information must be posted on the tenant notification board at least 30 days prior to the audit date."
+> Source: `https://www.toronto.ca/community-people/housing-shelter/rental-housing-rights-information/housing-property-standards/apartment-building-standards/rentsafeto-for-building-owners/rentsafeto-building-owners-requirements/`
+
+## Portal-agnostic core and Agent Skills
+
+The MCP server is portal-agnostic: point `CKAN_URL` at any CKAN instance and all tools work out of the box. Portal-specific domain knowledge (which datasets matter, how to chain searches by ward or entity, and the grounding discipline for citing source documents) lives separately in an Agent Skill.
+
+The reference Skill ships at [`skills/toronto-open-data/SKILL.md`](skills/toronto-open-data/SKILL.md) for the City of Toronto Open Data portal. Install it in your MCP client's skills directory or bundle it through ChatGPT Plugin Creator (see [docs/chatgpt-tunnel.md](docs/chatgpt-tunnel.md)). You can author similar Skills for other CKAN portals while reusing this server unchanged.
+
+## Configuration
+
+Set environment variables in the process environment (the server never auto-loads `.env` files):
+
+- `CKAN_URL`: Base URL of the target CKAN portal (for example `https://ckan0.cf.opendata.inter.prod-toronto.ca` or `https://demo.ckan.org`).
+- `CKAN_API_KEY`: (Optional) CKAN API key for reading protected datasets; unneeded for public Toronto Open Data.
+- `CKAN_DOC_ALLOWED_HOSTS`: (Optional) Comma-separated allowlist of hostnames the document tools may fetch. By default, public `http(s)` hosts are allowed and private, loopback, and link-local IP ranges are blocked (SSRF protection).
+- `CKAN_EXPOSE_ALL_TOOLS`: (Optional) Set to `1` to register the additional lower-frequency list and health endpoints alongside the 8 default tools.
+
+Example:
+
+```bash
+export CKAN_URL="https://demo.ckan.org"
+```
+
+## Available tools
+
+By default, the server registers **8 read-only tools** to keep per-turn tool schema context compact. Set `CKAN_EXPOSE_ALL_TOOLS=1` to enable the additional catalogue endpoints.
 
 ### Default tools
 
-**Packages/Datasets**
--   `ckan_package_show`: Show details of a specific package (trimmed by default; `full=True` for raw)
--   `ckan_package_search`: Search for packages (trimmed by default, with notes shortened to 300 characters; `full=True` for raw)
--   `ckan_dataset_schema`: Get the schema/structure of a dataset (resources and fields)
+**Packages and schemas**
 
-**Data Analysis**
--   `ckan_resource_preview`: Preview DataStore rows (field metadata reduced to `id` and `type`); return resource metadata when DataStore is unavailable (no CSV download fallback)
--   `ckan_datastore_search`: Search DataStore records with text queries, exact field filters, field selection, sorting and pagination (no arbitrary SQL). Returns 20 rows when `limit` is omitted
+- `ckan_package_show`: Inspect one package (trimmed summary by default; pass `full=True` for raw CKAN metadata).
+- `ckan_package_search`: Search packages (trimmed by default with `notes` shortened to 300 characters; pass `full=True` for raw CKAN output).
+- `ckan_dataset_schema`: List dataset resources and DataStore column definitions (`id`, `type`, descriptions).
 
-DataStore `q` uses the portal's full-text index. A value visible in a preview may
-return no text-search matches when the index does not cover that field. Use
-`filters={"FIELD_NAME": "value"}` for exact field matches, with multiple fields
-combined using AND; a list matches any listed value within a field. Match the
-schema's value types and use `limit=0` to request a count without rows. Keep `q`
-omitted when only exact filters are needed. Filtering
-preserves CKAN's returned records and counts; it does not aggregate or deduplicate
-rows. See the [CKAN DataStore search reference](https://docs.ckan.org/en/2.11/maintaining/datastore.html#ckanext.datastore.logic.action.datastore_search).
+**Data analysis**
 
-**Grounded Documentation** — read the authoritative documents linked from a dataset's metadata
-(`information_url` + links in `notes`), so the agent can answer legal/bylaw follow-ups from a cited
-source of truth instead of guessing.
--   `ckan_fetch_dataset_docs`: Crawl a dataset's linked docs (HTML + PDF, in-scope subpages) and return them as Markdown with source URLs. Output is capped at 60,000 characters in total (30,000 per page). The crawl follows redirects, scopes to the final URL, and skips non-document content types and files that fail extraction
--   `ckan_search_dataset_docs`: Return the top-k passages from those docs matching a query, each with its source URL and heading (citable)
--   `ckan_read_web_document`: Fetch a single URL as clean Markdown (public hosts only; see SSRF note)
+- `ckan_resource_preview`: Preview DataStore rows (column metadata reduced to `id` and `type`); returns resource metadata when DataStore is inactive (no CSV download fallback).
+- `ckan_datastore_search`: Query DataStore records with text queries (`q`), exact column `filters`, `fields` projection, `sort`, and pagination (no arbitrary SQL). Returns 20 rows when `limit` is omitted.
+
+DataStore `q` uses the portal's full-text index. A value visible in a preview can return zero text-search matches when the index does not cover that field or combination. Use `filters={"FIELD_NAME": "value"}` for exact matches (multiple fields combine with AND; a list matches any listed value in one field), match schema value types, and pass `limit=0` for a count without rows. Omit `q` when only exact filters are needed. Filtering preserves CKAN's returned rows and counts without aggregation or deduplication. See the [CKAN DataStore search reference](https://docs.ckan.org/en/2.11/maintaining/datastore.html#ckanext.datastore.logic.action.datastore_search).
+
+**Grounded documentation**
+
+Read authoritative documents linked from dataset metadata (`information_url` and URLs in `notes`) so answers to legal or bylaw questions quote verified sources:
+
+- `ckan_fetch_dataset_docs`: Crawl linked HTML and PDF documents (in-scope subpages) and return Markdown with source URLs. Output caps at 60,000 characters total (30,000 per page). Crawling follows redirects, scopes to the final URL, and skips non-document content types and files that fail extraction.
+- `ckan_search_dataset_docs`: Rank and return top-k matching passages using the built-in pure-Python Okapi BM25 scorer, each with its source URL and heading.
+- `ckan_read_web_document`: Fetch a single public URL as clean Markdown (subject to the SSRF guard and optional `CKAN_DOC_ALLOWED_HOSTS`).
 
 ### Additional tools (`CKAN_EXPOSE_ALL_TOOLS=1`)
--   `ckan_package_list`: List all packages
--   `ckan_organization_list` / `ckan_organization_show`: List / show organizations
--   `ckan_group_list`: List all groups
--   `ckan_tag_list`: List all tags
--   `ckan_resource_show`: Show resource details
--   `ckan_site_read`: Site information
--   `ckan_status_show`: Status and version information
 
-All tools advertise `readOnlyHint=true`, `destructiveHint=false`,
-`idempotentHint=true` and `openWorldHint=true`. These describe tool behavior;
-they do not provide authentication or enforce permissions.
+- `ckan_package_list`: List all packages.
+- `ckan_organization_list` / `ckan_organization_show`: List or show organizations.
+- `ckan_group_list`: List all groups.
+- `ckan_tag_list`: List all tags.
+- `ckan_resource_show`: Show resource details.
+- `ckan_site_read`: Site information.
+- `ckan_status_show`: Status and version information.
+
+All tools advertise MCP annotations `readOnlyHint=true`, `destructiveHint=false`, `idempotentHint=true`, and `openWorldHint=true`. These describe tool behavior and do not enforce authentication or portal permissions.
 
 ## Resources
 
-The server also provides the following resources:
+- `ckan://config`: Current server configuration (`base_url` and `api_key_configured` flag).
 
--   `ckan://config`: Server configuration
+## Running the server in other environments
+
+### Direct CLI
+
+```bash
+CKAN_URL=https://ckan0.cf.opendata.inter.prod-toronto.ca uv run --frozen ckan-mcp-server
+```
+
+### Docker
+
+```bash
+docker build -t ckan-mcp-server .
+docker run --rm -i -e CKAN_URL="https://demo.ckan.org" ckan-mcp-server
+```
+
+### Docker Compose
+
+```bash
+# Interactive stdio instance (when no other instance is running)
+CKAN_URL=https://demo.ckan.org docker compose --profile stdio run --rm ckan-mcp-server-stdio
+```
+
+### ChatGPT Developer Mode and private tunnel
+
+For ChatGPT Developer Mode, OpenAI Secure MCP Tunnel handoff (`scripts/start_private_tunnel.py`), Plugin Creator bundling, and the Linux systemd user service (`deploy/ckan-mcp-tunnel.service.in`), see [docs/chatgpt-tunnel.md](docs/chatgpt-tunnel.md).
 
 ## Development and transport validation
 
@@ -267,126 +215,24 @@ uv sync --all-extras --frozen
 make check
 ```
 
-The default suite is offline and includes MCP discovery/calls and Streamable HTTP
-initialization through an in-process ASGI client. No listening socket is opened.
-Passing offline tests does not establish live portal health.
+`make check` runs `uv run ruff check .`, `uv run ruff format --check .`, and `uv run pytest -q`. The 110-test default suite runs offline and exercises MCP tool discovery, tool calls, SSRF/crawler boundaries, BM25 ranking, and Streamable HTTP initialization through an in-process ASGI client without opening a listening socket. Passing offline tests does not check live portal availability.
 
-The default transport is stdio. `MCP_TRANSPORT=http` selects Streamable HTTP at
-`/mcp`; `MCP_HOST` defaults to `127.0.0.1` and `MCP_PORT` to `8000`.
-`MCP_TRANSPORT=sse` remains available for legacy clients. Check running services
-and choose an unused port before starting HTTP. The Compose HTTP profile publishes
-port 8000 on the loopback interface only and has no application authentication;
-review access controls before exposing it further.
+The default transport is `stdio`. Setting `MCP_TRANSPORT=http` enables Streamable HTTP at `/mcp` (`MCP_HOST` defaults to `127.0.0.1` and `MCP_PORT` defaults to `8000`). `MCP_TRANSPORT=sse` remains available for legacy clients. Check running services and choose an unused port before starting HTTP. The Compose HTTP profile binds port 8000 to loopback only and carries no application authentication; review access controls before exposing it beyond loopback.
 
-## Private tunnel and service reference
+## Proposed read features
 
-Run the following commands from the repository root.
+See the [gallery capability-gap research snapshot](docs/research/toronto-gallery-capability-gaps.md) for nine evidence-backed proposals, priorities, tradeoffs, and proposed acceptance tests (proposals only, separate from registered tools):
 
-### User-operated private tunnel handoff (Linux)
+- **Bounded file previews:** sample CSV or GeoJSON when DataStore is unavailable, with explicit byte/row limits, format restrictions, and provenance.
+- **Dataset quality summaries:** report freshness, licensing, field completeness, and retired-dataset warnings while distinguishing metadata claims from measured data.
 
-With the existing tunnel-client binary, run this yourself in an ordinary terminal,
-not an agent-captured terminal. Replace the binary path with its installed location:
-
-```bash
-.venv/bin/python scripts/start_private_tunnel.py --binary /path/to/tunnel-client
-```
-
-The helper asks for a **dedicated CKAN tunnel ID**, your `SAVE` confirmation, and
-then the runtime API key through a hidden prompt. It saves the key under
-`.local-tunnel/runtime-key` with mode 0600 inside a mode-0700 directory. The
-separate `ckan` profile references the file; the key is never placed in command
-arguments, shell history, or the profile itself. Private state is Git-ignored.
-The helper does not read or reuse another service's environment or credentials.
-
-A second `CONNECT` confirmation authorizes doctor and foreground startup. Doctor
-failure stops the procedure; resolve the reported permission/configuration issue
-before retrying. Keep the terminal open. Ctrl-C stops this CKAN process. No system
-service or ChatGPT app is installed. A process lock prevents a duplicate launch
-through this helper. Restart the saved CKAN profile using the same command with
-`--resume`; this requires `CONNECT` again and does not prompt for or read the key
-in the Python helper (tunnel-client resolves its file reference).
-
-The health listener uses an available loopback port recorded in
-`.local-tunnel/health.url`, with its PID in `.local-tunnel/tunnel.pid`. After the
-user confirms setup is complete, verify readiness using the installed binary:
-
-```bash
-/path/to/tunnel-client health --url-file .local-tunnel/health.url \
-  --pid-file .local-tunnel/tunnel.pid --require-control-plane-poll --json
-```
-
-Agent handoff boundary: do not run this helper's credential-entry flow through
-agent tools, read the credential file, or inspect the user's clipboard/Notepad.
-User-operated saving and connection confirmation must precede agent readiness
-checks. Verify any existing independent tunnel remains healthy separately.
-
-### Persistent user service
-
-`deploy/ckan-mcp-tunnel.service.in` is the native systemd template. Render
-`@REPO_ROOT@` and `@TUNNEL_BINARY@` to reviewed absolute paths, keep the result
-owner-only at `.local-tunnel/ckan-mcp-tunnel.service`, and validate it with
-`systemd-analyze --user verify` before activation. The saved profile and key file
-must already exist from the user-operated handoff. The unit contains a credential
-file reference only and clears inherited environment overrides. Never put key
-values in a unit, command argument, log, or Git.
-
-This service supervises native tunnel-client, which launches CKAN's virtualenv
-stdio server. Docker is not involved. It restarts after exit with a 10-second
-delay, stops its own process group, and uses the same CKAN lock as the terminal
-helper. Lock contention exits without a restart loop. Loopback health ports are
-allocated automatically, independently of other tunnels.
-
-**User activation:** review the prepared unit, then press Ctrl-C in the terminal
-running the foreground CKAN tunnel. Do not stop other tunnels. From this repository,
-run the following yourself to authorize persistent access with the saved key:
-
-```bash
-flock --nonblock .local-tunnel/run.lock true && \
-  systemctl --user enable --now "$PWD/.local-tunnel/ckan-mcp-tunnel.service"
-```
-
-The first command refuses activation while the foreground helper holds the lock.
-The second links/enables this separate user unit and starts it immediately. It
-will subsequently start with the user manager; boot startup without a login needs
-user lingering to be enabled (check it separately; do not change it implicitly).
-Keep the checkout and its private state in place while this service is enabled.
-
-After user-confirmed activation, verify `is-enabled`, `is-active`, `Restart`,
-`RestartUSec`, `MainPID`, and `NRestarts` with `systemctl --user`, then use the
-health command above to verify a successful control-plane poll. Separately verify
-any existing tunnel's health. Local readiness does not establish that a ChatGPT
-connection can discover tools; verify that connection separately.
-
-To stop and remove autostart yourself:
-
-```bash
-systemctl --user disable --now ckan-mcp-tunnel.service
-```
-
-## Read features proposed for a later decision
-
-These are proposals, not additional registered tools:
-
-See the [gallery capability-gap research snapshot](docs/research/toronto-gallery-capability-gaps.md)
-for nine evidence-backed proposals, priorities, tradeoffs and proposed acceptance tests.
-
-- **Bounded file previews:** sample CSV/GeoJSON when DataStore is unavailable.
-  Agree on byte/row limits, supported formats and provenance before adding downloads.
-- **Dataset quality summaries:** report freshness, licensing, field completeness
-  and retired-dataset warnings, distinguishing metadata claims from measured data.
-
-Keep the default eight-tool surface small; prefer an optional parameter or
-opt-in capability where appropriate. Arbitrary SQL, bulk exports and write tools
-are outside this maintenance change.
+Arbitrary SQL, bulk exports, and write tools remain out of scope.
 
 ## License
 
-Mozilla Public License Version 2.0
+Mozilla Public License Version 2.0 ([LICENSE](LICENSE)).
 
 ## Authors
 
--   **Current Maintainer**: Ruchir Attri (ruchir.attri99@gmail.com)
--   **Original Author**: (C) 2025, Ondics GmbH, https://ondics.de
-
----
-Author: Claude Code | Model: claude-sonnet-5-5 | Date: 2026-11-11 (updated)
+- **Current Maintainer:** Ruchir Attri (ruchir.attri99@gmail.com)
+- **Original Author:** (C) 2025, Ondics GmbH, https://ondics.de

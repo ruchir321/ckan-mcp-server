@@ -71,6 +71,3 @@
 2025-05-25
 
 * ENH: initial release with basic toolset
-
----
-Author: Claude Code | Model: claude-sonnet-5-5 | Date: 2026-11-11 (updated)

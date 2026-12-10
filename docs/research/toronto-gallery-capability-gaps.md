@@ -1,23 +1,22 @@
 # Cross-project CKAN MCP capability backlog
 
-> **Research snapshot, not an implementation plan or registered capability.**
+> **Research snapshot.** This document records evidence-backed proposals, separate from registered server capabilities.
 >
-> Canonical report: [CKAN-CAPABILITY-GAPS.md](../../../toronto-open-data-gallery-research/CKAN-CAPABILITY-GAPS.md)
-> in the local `toronto-open-data-gallery-research` repository, source commit
-> **7f91c5b1cf0cb046b1ba5bd49fe32cb266004c42**. This copy was added on 2026-10-02.
-> Only this provenance block and companion-repository links differ from that source.
+> Provenance: archived snapshot of the internal Toronto Open Data Gallery
+> capability-gap analysis (recorded 2026-10-02, source commit
+> `7f91c5b1cf0cb046b1ba5bd49fe32cb266004c42`).
 >
 > **Sync responsibility:** the CKAN repository maintainer owns deliberate refreshes
-> from the canonical research report. Update its source commit and date when syncing;
+> from the canonical research record. Update the source commit and date when syncing;
 > there is no automatic synchronization. Record implementation decisions separately
-> in this repository instead of treating this snapshot as current server behavior.
+> in this repository and keep this snapshot distinct from current server behavior.
 >
-> Inventory and supporting research links require the sibling local research checkout;
-> they are not vendored here and will not resolve in a standalone clone or GitHub view.
-> Immutable public code citations remain usable independently. The behavior baseline
-> below is MCP commit `e87ae8b`, not a claim about subsequent revisions.
+> Supporting inventory tables and metadata exports were compiled in a separate
+> private research archive and are not vendored here. Immutable public code
+> citations below remain usable independently. The behavior baseline below is
+> MCP commit `e87ae8b` and makes no claim about subsequent revisions.
 
-Research date: **2026-10-02 UTC**. Proposals only; no server/client or creator code changed. Re-inspected the clean local MCP at **e87ae8bcd76b90db72a0cadd88b5a799909706a3**. The [88-entry inventory](../../../toronto-open-data-gallery-research/research/inventory.json), [ranked source evidence](../../../toronto-open-data-gallery-research/RANKED-REPORT.md), [live metadata checks](../../../toronto-open-data-gallery-research/research/datasets.json), and [Transportation Services ownership checks](../../../toronto-open-data-gallery-research/research/transportation-ownership.json) underpin this map. The deep code sample is selective, not a demonstration that all 88 projects need these features. Creator demand and time saved remain untested.
+Research date: **2026-10-02 UTC**. Proposals only; no server/client or creator code changed. Re-inspected the clean local MCP at **e87ae8bcd76b90db72a0cadd88b5a799909706a3**. An 88-entry Toronto Open Data Gallery inventory, ranked source evidence, live metadata checks, and Transportation Services ownership checks (archived in the internal research record) underpin this map. The deep code sample is selective and does not demonstrate that all 88 projects need these features. Creator demand and time saved remain untested.
 
 **Recommended sequence:** improve result diagnostics and metadata provenance first; add bounded file inspection next; then evaluate resource contracts and client orchestration. Keep bulk computation and spatial analysis in deterministic clients. SQL is a conditional option, not the assumed solution.
 

@@ -26,6 +26,7 @@ __pycache__/
 .local-tunnel/
 
 docs/*
+!docs/chatgpt-tunnel.md
 !docs/research/
 docs/research/*
 !docs/research/toronto-gallery-capability-gaps.md
