@@ -504,6 +504,104 @@ async def test_crawl_reports_coverage_for_101_page_pdf_http_errors_robots_and_ss
     assert "404" in by_url["https://site.test/a/missing"]["reason"]
 
 
+def test_canonicalize_strips_tracking_params_and_preserves_functional_ones():
+    assert (
+        ds.canonicalize("https://Example.Test/str/?WT.rd_id=123&utm_source=portal#top")
+        == "https://example.test/str/"
+    )
+    assert (
+        ds.canonicalize(
+            "https://example.test/doc?page=2&utm_medium=email&fbclid=abc&gclid=xyz&lang=en"
+        )
+        == "https://example.test/doc?page=2&lang=en"
+    )
+    assert ds.canonicalize("https://example.test/doc?wt.mc_id=9") == "https://example.test/doc"
+
+
+async def test_crawl_dedups_tracking_param_urls_and_yields_five_unique_bm25_slots():
+    base = "https://site.test/short-term-rentals/"
+    tracked = f"{base}?WT.rd_id=short-term-rentals"
+    html = (
+        "<h1>Short-Term Rentals</h1>"
+        f'<a href="{tracked}">mirror</a>'
+        "<h2>Registration Rules</h2>"
+        "<p>Operators must hold a valid registration number to revoke or renew.</p>"
+        "<h2>Grounds to Revoke</h2>"
+        "<p>Revocation of registrations occurs for false statements or bylaw offences.</p>"
+        "<h2>Hearing Process</h2>"
+        "<p>Notice of intent to revoke a registration grants a tribunal hearing.</p>"
+        "<h2>Reapplication Wait</h2>"
+        "<p>After revocation of a registration, waiting periods apply before reapplying.</p>"
+        "<h2>Enforcement Audits</h2>"
+        "<p>Inspectors verify registration compliance and grounds to revoke listings.</p>"
+    )
+    with aioresponses() as m:
+        # Register only once (repeat=False): a second fetch would fail the test.
+        m.get(base, body=html, content_type="text/html")
+        result = await ds.crawl([base, tracked], obey_robots=False, delay=0, max_depth=2)
+
+    assert len(result.pages) == 1
+    assert result.pages[0].url == base
+    assert result.skipped == []
+    hits = ds.rank_sections(result.pages, "revocation of registrations grounds to revoke", k=5)
+    assert len(hits) == 5
+    assert len({ds._text_hash(h.text) for h in hits}) == 5
+
+
+async def test_crawl_dedups_duplicate_failing_seeds_into_single_skip():
+    base = "https://site.test/docs/missing"
+    tracked = f"{base}?WT.rd_id=dup&utm_source=portal"
+    with aioresponses() as m:
+        m.get(base, status=404)
+        result = await ds.crawl([base, tracked], obey_robots=False, delay=0)
+    assert result.pages == []
+    assert len(result.skipped) == 1
+    assert result.skipped[0].url == base
+    assert result.skipped[0].stage == "fetch"
+
+
+async def test_crawl_dedups_identical_content_across_distinct_urls():
+    a = "https://site.test/docs/a"
+    b = "https://site.test/docs/b"
+    with aioresponses() as m:
+        m.get(a, body="<h1>Rules</h1><p>Operators   must register.</p>", content_type="text/html")
+        m.get(b, body="<h1>Rules</h1><p>Operators must\nregister.</p>", content_type="text/html")
+        result = await ds.crawl([a, b], obey_robots=False, delay=0)
+    assert [p.url for p in result.pages] == [a]
+    assert result.skipped == []
+
+
+def test_rank_sections_dedups_identical_passages_by_normalized_hash():
+    dup_body = "Revocation of registrations applies when grounds to revoke are established."
+    pages = [
+        Page(
+            "https://site.test/p1",
+            "STR",
+            (
+                f"# Section 1\n{dup_body}\n"
+                "# Section 2\nRevocation notice must be served in writing.\n"
+                "# Section 3\nGrounds to revoke include repeated noise complaints.\n"
+                "# Section 4\nRegistrations may be suspended pending revocation review.\n"
+                "# Section 5\nAppeal of revocation is heard by the licensing tribunal.\n"
+            ),
+            "html",
+        ),
+        Page(
+            "https://site.test/p2",
+            "STR Mirror",
+            (
+                "# Mirror 1\n"
+                "Revocation   of registrations\n"
+                "applies when grounds to revoke are established.\n"
+            ),
+            "html",
+        ),
+    ]
+    hits = ds.rank_sections(pages, "revocation registrations grounds revoke", k=5)
+    assert len(hits) == 5
+    assert len({ds._text_hash(h.text) for h in hits}) == 5
+
+
 def test_discover_doc_urls_finds_bare_urls_and_strips_punctuation():
     pkg = {"notes": "Details at https://x.test/a/info. See also (https://x.test/b)."}
     assert ds.discover_doc_urls(pkg) == ["https://x.test/a/info", "https://x.test/b"]
