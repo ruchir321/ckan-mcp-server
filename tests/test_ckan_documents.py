@@ -178,6 +178,45 @@ def test_first_heading_strips_markdown_links():
     assert ds._first_heading("# [RentSafeTO](https://toronto.ca)\n\ntext") == "RentSafeTO"
 
 
+def test_stem_and_spelling_normalization():
+    assert ds._stem_token("revocation") == ds._stem_token("revoke")
+    assert ds._stem_token("registrations") == ds._stem_token("register")
+    assert ds._stem_token("registered") == ds._stem_token("register")
+    assert ds._stem_token("registering") == ds._stem_token("register")
+    assert ds._stem_token("evaluated") == ds._stem_token("evaluation")
+    assert ds._stem_token("evaluating") == ds._stem_token("evaluate")
+    assert ds._stem_token("applied") == ds._stem_token("apply")
+    assert ds._stem_token("application") == ds._stem_token("apply")
+    assert ds._stem_token("violated") == ds._stem_token("violation")
+    assert ds._stem_token("operating") == ds._stem_token("operator")
+    assert ds._stem_token("located") == ds._stem_token("location")
+    assert ds._stem_token("administered") == ds._stem_token("administration")
+    assert ds._stem_token("offences") == ds._stem_token("offenses")
+    assert ds._stem_token("licences") == ds._stem_token("license")
+    assert ds._stem_token("storeys") == ds._stem_token("story")
+    assert ds._stem_token("cancelled") == ds._stem_token("cancellation")
+    # Guard against 4-letter silent-e collisions (rate vs rat).
+    assert ds._stem_token("rate") != ds._stem_token("rat")
+
+
+def test_rank_sections_prefers_exact_matches_over_synonym_only_matches():
+    pages = [
+        Page(
+            "u",
+            "Rules",
+            (
+                "# Revocation\nThe municipality may revoke a permit for violations.\n"
+                "# Cancellation\nAn applicant may cancel a permit before issue.\n"
+            ),
+            "html",
+        )
+    ]
+    hits = ds.rank_sections(pages, "cancel permit", k=2)
+    assert len(hits) == 2
+    assert hits[0].heading == "Cancellation"
+    assert hits[1].heading == "Revocation"
+
+
 def test_rank_sections_returns_relevant_section():
     pages = [
         Page("u1", "Standards", "# Heating\nLandlords must provide heat between months.", "html"),
