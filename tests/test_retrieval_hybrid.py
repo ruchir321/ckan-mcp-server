@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
+import time
+import types
 
 import pytest
 from aioresponses import aioresponses
@@ -136,6 +139,156 @@ def test_rrf_fuse_promotes_shared_hits_and_breaks_ties_deterministically():
     assert fused[0] == 2
     assert fused[1] == 1
     assert set(fused) == {0, 1, 2, 3}
+
+
+def test_rrf_fuse_prefers_exact_lexical_match_on_equal_rrf_score():
+    # idx 0 is lexical #1 (opaque exact ID); idx 1 is dense-only #1 (zero lexical overlap).
+    # Both receive 1 / (60 + 1); exact lexical match must win the tie.
+    fused = retrieval.rrf_fuse(
+        lexical_indices=[0],
+        dense_indices=[1],
+        lexical_scores=[12.5, 0.0],
+        dense_scores=[0.20, 0.35],
+        limit=5,
+        rrf_k=60,
+    )
+    assert fused == [0, 1]
+
+
+def test_parse_model_spec_and_revision_forwarding(tmp_path, monkeypatch):
+    assert retrieval._parse_model_spec("lightonai/DenseOn") == ("lightonai/DenseOn", None)
+    assert retrieval._parse_model_spec(
+        "lightonai/DenseOn@cb9947ebccb33862d24e3c7ca2edb25e51acd887"
+    ) == ("lightonai/DenseOn", "cb9947ebccb33862d24e3c7ca2edb25e51acd887")
+
+    local_dir = tmp_path / "model@v1"
+    local_dir.mkdir()
+    assert retrieval._parse_model_spec(str(local_dir)) == (str(local_dir), None)
+
+    captured: list[tuple[str, str, dict]] = []
+
+    class _StubST:
+        prompts = {"query": "query: ", "document": "document: "}
+
+        def __init__(self, repo_id: str, **kwargs):
+            captured.append(("st", repo_id, kwargs))
+
+        def encode(self, texts, **kwargs):
+            return [[1.0, 0.0] for _ in texts]
+
+    class _StubCE:
+        def __init__(self, repo_id: str, **kwargs):
+            captured.append(("ce", repo_id, kwargs))
+
+        def predict(self, pairs, **kwargs):
+            return 0.75 if len(pairs) == 1 else [0.5 for _ in pairs]
+
+    fake_mod = types.SimpleNamespace(SentenceTransformer=_StubST, CrossEncoder=_StubCE)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_mod)
+
+    dense = retrieval._SentenceTransformerDenseBackend("lightonai/DenseOn@abc123")
+    assert dense.encode_queries(["hi"]) == [[1.0, 0.0]]
+    rerank = retrieval._CrossEncoderRerankBackend("cross-encoder/test@def456")
+    assert rerank.score("hi", ["one candidate"]) == [0.75]
+
+    assert captured[0] == (
+        "st",
+        "lightonai/DenseOn",
+        {"local_files_only": True, "revision": "abc123"},
+    )
+    assert captured[1] == (
+        "ce",
+        "cross-encoder/test",
+        {"local_files_only": True, "revision": "def456"},
+    )
+
+
+def test_embedding_cache_deduplicates_within_batch_and_across_concurrent_cold_calls():
+    class _SlowCountingDense:
+        model_name = "fake/slow-counting"
+
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def encode_queries(self, queries: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in queries]
+
+        def encode_documents(self, texts: list[str]) -> list[list[float]]:
+            self.calls.append(list(texts))
+            time.sleep(0.05)
+            return [[1.0, 0.0] for _ in texts]
+
+    # Single-batch duplicate texts should be encoded once.
+    b1 = _SlowCountingDense()
+    vecs = retrieval._encode_documents_cached(["dup text", "dup   text", "other"], b1)
+    assert len(vecs) == 3
+    assert len(b1.calls) == 1
+    assert len(b1.calls[0]) == 2
+
+    # Two concurrent cold callers on the same dataset should encode only once.
+    retrieval.clear_caches()
+    b2 = _SlowCountingDense()
+    barrier = threading.Barrier(2)
+    results: list[list[list[float]]] = []
+
+    def _worker() -> None:
+        barrier.wait()
+        results.append(retrieval._encode_documents_cached(["doc a", "doc b", "doc c"], b2))
+
+    threads = [threading.Thread(target=_worker), threading.Thread(target=_worker)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(results) == 2
+    assert len(b2.calls) == 1
+    assert len(b2.calls[0]) == 3
+
+
+def test_non_finite_dense_vectors_and_rerank_scores_fall_back_cleanly(caplog):
+    pages = [
+        Page(
+            "https://site.test/str",
+            "STR",
+            "# Revocation\nCity may revoke registrations.\n# Other\nGeneral info.",
+            "html",
+        )
+    ]
+
+    class _NanDense:
+        model_name = "fake/nan-dense"
+
+        def encode_queries(self, queries: list[str]) -> list[list[float]]:
+            return [[float("nan"), 1.0] for _ in queries]
+
+        def encode_documents(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in texts]
+
+    with caplog.at_level("WARNING"):
+        hits = ds.rank_sections(
+            pages, "revoke registration", k=2, mode="hybrid", dense_backend=_NanDense()
+        )
+    assert [h.heading for h in hits] == ["Revocation"]
+    assert "falling back to lexical mode" in caplog.text
+
+    caplog.clear()
+    dense = _MappedDenseBackend(
+        query_vec=[1.0, 0.0],
+        doc_vectors={"Revocation": [0.99, 0.01], "Other": [0.6, 0.8]},
+    )
+    nan_reranker = _FakeReranker(lambda _q, text: float("nan") if "Other" in text else 1.0)
+    with caplog.at_level("WARNING"):
+        hits = ds.rank_sections(
+            pages,
+            "revoke registration",
+            k=2,
+            mode="hybrid-rerank",
+            dense_backend=dense,
+            rerank_backend=nan_reranker,
+        )
+    assert [h.heading for h in hits] == ["Revocation", "Other"]
+    assert "falling back to hybrid RRF results" in caplog.text
 
 
 def test_lexical_mode_never_invokes_ml_backends():

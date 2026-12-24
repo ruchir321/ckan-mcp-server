@@ -15,6 +15,7 @@ projects as part of this project's work.
 - `ckan_mcp_server/server.py`: MCP tools, resources, and process lifecycle.
 - `ckan_mcp_server/client.py`: CKAN API client.
 - `ckan_mcp_server/documents.py`: document fetching, extraction, and search.
+- `ckan_mcp_server/retrieval.py`: optional local hybrid retrieval and reranking.
 - `skills/toronto-open-data/`: Toronto-specific workflows and grounding guidance.
 - `tests/`: automated validation.
 - `README.md`, `pyproject.toml`, `Makefile`, and `.github/workflows/ci.yml`:
@@ -29,7 +30,8 @@ Use `uv` or the existing project virtual environment for Python execution and
 dependency management; use Docker when the task requires container validation.
 Never run bare `pip install` on the host.
 
-The locked development dependency setup is `uv sync --all-extras --frozen`.
+The locked zero-ML development dependency setup is `uv sync --extra dev --frozen`
+(add `--extra hybrid` only when testing optional local dense/reranker retrieval).
 Do not install or update dependencies unnecessarily.
 
 Before starting a server, inspect existing processes, listeners, and deployment
