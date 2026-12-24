@@ -198,7 +198,29 @@ def test_split_sections_chunks_long_bodies():
     secs = ds.split_sections(page)
     assert len(secs) > 1  # corpus is no longer a single doc
     assert all(s.heading == "Heating" for s in secs)  # heading preserved across chunks
-    assert all(len(s.text) <= ds.MAX_SECTION_CHARS + 80 for s in secs)
+    assert all(0 < len(s.text) <= ds.MAX_SECTION_CHARS for s in secs)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        # 10k+ single paragraph with sentences (mirrors Neighbourhood Profiles overflow)
+        " ".join(
+            f"Sentence number {i} describes a civic reporting obligation." for i in range(220)
+        ),
+        # Large Markdown table with single newlines and no blank lines
+        "\n".join(f"| Row {i} | Value {i} | Description text here |" for i in range(120)),
+        # Single punctuation-free run of words
+        " ".join(f"word{i}" for i in range(450)),
+        # Single unbroken token with no whitespace
+        "x" * 3500,
+    ],
+)
+def test_emit_sections_never_exceeds_max_section_chars(body):
+    secs = ds._emit_sections("https://site.test/doc", "Rules", body)
+    assert len(secs) >= 2
+    assert all(0 < len(s.text) <= ds.MAX_SECTION_CHARS for s in secs)
+    assert all(s.heading == "Rules" for s in secs)
 
 
 # --- SSRF guard ---
