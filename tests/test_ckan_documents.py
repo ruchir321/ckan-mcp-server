@@ -509,6 +509,20 @@ async def test_gather_reuses_a_larger_cached_crawl(monkeypatch):
     assert smaller.unvisited == 5
 
 
+async def test_gather_validates_bounds_even_when_cache_is_warm(monkeypatch):
+    calls = []
+    pages = [Page("https://site.test/a/0", "0", "t", "html")]
+    monkeypatch.setattr(ds, "crawl", _counting_crawl(calls, pages))
+    await ds.gather_dataset_pages(["https://site.test/a/"], max_pages=5)
+
+    for bad_pages in (0, -1, ds.MAX_CRAWL_PAGES + 1):
+        with pytest.raises(ds.DocumentLimitError):
+            await ds.gather_dataset_pages(["https://site.test/a/"], max_pages=bad_pages)
+    for bad_depth in (-1, ds.MAX_CRAWL_DEPTH + 1):
+        with pytest.raises(ds.DocumentLimitError):
+            await ds.gather_dataset_pages(["https://site.test/a/"], max_depth=bad_depth)
+
+
 async def test_gather_runs_one_crawl_for_concurrent_requests(monkeypatch):
     calls = []
     monkeypatch.setattr(ds, "crawl", _counting_crawl(calls, []))

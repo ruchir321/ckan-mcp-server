@@ -566,6 +566,10 @@ async def gather_dataset_pages(
 
     A cached crawl serves any request for the same or fewer pages, and only one
     crawl per key runs at a time."""
+    if not 1 <= max_pages <= MAX_CRAWL_PAGES:
+        raise DocumentLimitError(f"max_pages must be between 1 and {MAX_CRAWL_PAGES}")
+    if not 0 <= max_depth <= MAX_CRAWL_DEPTH:
+        raise DocumentLimitError(f"max_depth must be between 0 and {MAX_CRAWL_DEPTH}")
     key = (tuple(sorted(canonicalize(u) for u in seed_urls)), max_depth)
     lock = _CACHE_LOCKS.setdefault(key, asyncio.Lock())
     async with lock:
