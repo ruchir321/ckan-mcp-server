@@ -1,7 +1,8 @@
-.PHONY: help sync lint format-check test check docker-build
+.PHONY: help sync sync-hybrid lint format-check test check docker-build
 
 help:
-	@echo "sync          Install locked dependencies"
+	@echo "sync          Install locked zero-ML development dependencies"
+	@echo "sync-hybrid   Install locked development + optional local hybrid/rerank dependencies"
 	@echo "lint          Run Ruff lint checks"
 	@echo "format-check  Verify Ruff formatting"
 	@echo "test          Run the offline test suite"
@@ -9,7 +10,10 @@ help:
 	@echo "docker-build  Build the production image"
 
 sync:
-	uv sync --all-extras --frozen
+	uv sync --extra dev --frozen
+
+sync-hybrid:
+	uv sync --extra dev --extra hybrid --frozen
 
 lint:
 	uv run ruff check .
