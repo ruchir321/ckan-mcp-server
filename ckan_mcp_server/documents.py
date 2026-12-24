@@ -21,7 +21,8 @@ import socket
 import ssl
 import time
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 from urllib.parse import urljoin, urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
 
@@ -49,9 +50,11 @@ MAX_PDF_TEXT_CHARS = 2_000_000
 
 MAX_CACHE_ENTRIES = 32
 
-# key (seeds, max_depth) -> (timestamp, max_pages crawled with, pages)
+# key (seeds, max_depth) -> (timestamp, max_pages crawled with, CrawlResult)
 _CACHE: dict = {}
 _CACHE_LOCKS: dict = {}
+
+MAX_SKIP_REASON_CHARS = 200
 
 
 class DocumentSecurityError(ValueError):
@@ -85,6 +88,41 @@ class Page:
     title: str
     text: str
     content_type: str  # "html" | "pdf"
+
+
+@dataclass
+class SkippedUrl:
+    url: str
+    stage: str  # "ssrf" | "robots" | "fetch" | "limit" | "extract" | "redirect_scope"
+    reason: str
+
+
+@dataclass
+class CrawlResult:
+    pages: list[Page]
+    skipped: list[SkippedUrl] = field(default_factory=list)
+    unvisited: int = 0
+
+    def coverage_summary(self) -> dict[str, Any]:
+        counts = Counter(item.stage for item in self.skipped)
+        return {
+            "fetched": len(self.pages),
+            "skipped": len(self.skipped),
+            "unvisited": self.unvisited,
+            "by_stage": dict(sorted(counts.items())),
+            "skipped_urls": [
+                {"url": item.url, "stage": item.stage, "reason": item.reason}
+                for item in self.skipped
+            ],
+        }
+
+
+def _short_reason(exc_or_msg: Exception | str) -> str:
+    text = str(exc_or_msg).strip() or type(exc_or_msg).__name__
+    text = " ".join(text.split())
+    if len(text) > MAX_SKIP_REASON_CHARS:
+        return text[: MAX_SKIP_REASON_CHARS - 3] + "..."
+    return text
 
 
 @dataclass
@@ -397,7 +435,7 @@ async def crawl(
     session: aiohttp.ClientSession | None = None,
     obey_robots: bool = True,
     delay: float = DEFAULT_DELAY,
-) -> list[Page]:
+) -> CrawlResult:
     """Breadth-first crawl scoped to each seed's host + path prefix."""
     if not 1 <= max_pages <= MAX_CRAWL_PAGES:
         raise DocumentLimitError(f"max_pages must be between 1 and {MAX_CRAWL_PAGES}")
@@ -409,6 +447,7 @@ async def crawl(
         session = create_safe_session()
 
     pages: list[Page] = []
+    skipped: list[SkippedUrl] = []
     robots_cache: dict = {}
     queue: deque = deque((canonicalize(u), 0) for u in seed_urls)
     seen = {url for url, _ in queue}
@@ -419,14 +458,38 @@ async def crawl(
             url, depth = queue.popleft()
             if not await asyncio.to_thread(is_safe_url, url):
                 logger.warning("SSRF guard: skipping non-public URL %s", url)
+                skipped.append(
+                    SkippedUrl(
+                        url=url,
+                        stage="ssrf",
+                        reason="URL does not resolve to an allowed public http(s) address",
+                    )
+                )
                 continue
             if obey_robots and not await _allowed(session, url, robots_cache):
                 logger.info("robots.txt disallows %s", url)
+                skipped.append(
+                    SkippedUrl(url=url, stage="robots", reason="disallowed by robots.txt")
+                )
                 continue
             try:
                 final_url, ctype, body = await fetch_document(session, url)
+            except DocumentSecurityError as e:
+                logger.warning("SSRF guard blocked %s: %s", url, e)
+                skipped.append(SkippedUrl(url=url, stage="ssrf", reason=_short_reason(e)))
+                continue
+            except DocumentLimitError as e:
+                logger.warning("Limit exceeded for %s: %s", url, e)
+                skipped.append(SkippedUrl(url=url, stage="limit", reason=_short_reason(e)))
+                continue
+            except aiohttp.ClientResponseError as e:
+                reason = f"HTTP {e.status}: {e.message}" if e.message else f"HTTP {e.status}"
+                logger.warning("Failed to fetch %s: %s", url, reason)
+                skipped.append(SkippedUrl(url=url, stage="fetch", reason=_short_reason(reason)))
+                continue
             except Exception as e:
                 logger.warning("Failed to fetch %s: %s", url, e)
+                skipped.append(SkippedUrl(url=url, stage="fetch", reason=_short_reason(e)))
                 continue
 
             final_url = canonicalize(final_url)
@@ -437,9 +500,19 @@ async def crawl(
                         prefixes.append(prefix)
                 elif not _in_any_scope(final_url, prefixes):
                     logger.info("Dropping %s: redirected out of scope to %s", url, final_url)
+                    skipped.append(
+                        SkippedUrl(
+                            url=url,
+                            stage="redirect_scope",
+                            reason=_short_reason(f"redirected out of scope to {final_url}"),
+                        )
+                    )
                     continue
                 if obey_robots and not await _allowed(session, final_url, robots_cache):
                     logger.info("robots.txt disallows %s", final_url)
+                    skipped.append(
+                        SkippedUrl(url=final_url, stage="robots", reason="disallowed by robots.txt")
+                    )
                     continue
             if final_url in fetched:
                 continue
@@ -458,8 +531,13 @@ async def crawl(
                     md = await asyncio.to_thread(html_to_markdown, body)
                     title = _first_heading(md) or _title_from_url(final_url)
                     page = Page(final_url, title, md, "html")
+            except DocumentLimitError as e:
+                logger.warning("Limit exceeded extracting %s: %s", final_url, e)
+                skipped.append(SkippedUrl(url=final_url, stage="limit", reason=_short_reason(e)))
+                continue
             except Exception as e:
                 logger.warning("Failed to extract %s: %s", final_url, e)
+                skipped.append(SkippedUrl(url=final_url, stage="extract", reason=_short_reason(e)))
                 continue
             pages.append(page)
             if page.content_type == "html" and depth < max_depth:
@@ -475,7 +553,7 @@ async def crawl(
         if own_session:
             await session.close()
 
-    return pages
+    return CrawlResult(pages=pages, skipped=skipped, unvisited=len(queue))
 
 
 async def gather_dataset_pages(
@@ -483,7 +561,7 @@ async def gather_dataset_pages(
     max_pages: int = DEFAULT_MAX_PAGES,
     max_depth: int = DEFAULT_MAX_DEPTH,
     session: aiohttp.ClientSession | None = None,
-) -> list[Page]:
+) -> CrawlResult:
     """crawl() with an in-process TTL cache keyed by seeds and depth.
 
     A cached crawl serves any request for the same or fewer pages, and only one
@@ -494,17 +572,22 @@ async def gather_dataset_pages(
         cached = _CACHE.get(key)
         now = time.time()
         if cached and now - cached[0] < CACHE_TTL:
-            _, crawled_with, cached_pages = cached
-            if crawled_with >= max_pages or len(cached_pages) < crawled_with:
-                return cached_pages[:max_pages]
-        pages = await crawl(seed_urls, max_pages=max_pages, max_depth=max_depth, session=session)
+            _, crawled_with, cached_result = cached
+            if crawled_with >= max_pages or len(cached_result.pages) < crawled_with:
+                extra_unvisited = max(0, len(cached_result.pages) - max_pages)
+                return CrawlResult(
+                    pages=cached_result.pages[:max_pages],
+                    skipped=list(cached_result.skipped),
+                    unvisited=cached_result.unvisited + extra_unvisited,
+                )
+        result = await crawl(seed_urls, max_pages=max_pages, max_depth=max_depth, session=session)
         now = time.time()
-        _CACHE[key] = (now, max_pages, pages)
+        _CACHE[key] = (now, max_pages, result)
         for k in [k for k, v in _CACHE.items() if now - v[0] >= CACHE_TTL]:
             del _CACHE[k]
         while len(_CACHE) > MAX_CACHE_ENTRIES:
             del _CACHE[min(_CACHE, key=lambda k: _CACHE[k][0])]
-        return pages
+        return result
 
 
 # --- Tier 1 retrieval ---
