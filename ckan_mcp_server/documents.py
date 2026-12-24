@@ -11,6 +11,7 @@ store. An in-process TTL cache avoids re-crawling within a session.
 """
 
 import asyncio
+import hashlib
 import io
 import ipaddress
 import logging
@@ -23,7 +24,7 @@ import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
 
 import aiohttp
@@ -224,10 +225,27 @@ def discover_doc_urls(package: dict) -> list[str]:
     return ordered
 
 
+def _is_tracking_param(name: str) -> bool:
+    low = name.lower()
+    return low.startswith(("wt.", "utm_")) or low in {"fbclid", "gclid"}
+
+
 def canonicalize(url: str) -> str:
-    """Normalize a URL for dedup: lowercase host, drop fragment."""
+    """Normalize a URL for dedup: lowercase host, drop fragment and tracking query params."""
     p = urlparse(url)
-    return urlunparse(p._replace(netloc=p.netloc.lower(), fragment=""))
+    query = p.query
+    if query:
+        kept = [
+            (k, v) for k, v in parse_qsl(query, keep_blank_values=True) if not _is_tracking_param(k)
+        ]
+        query = urlencode(kept)
+    return urlunparse(p._replace(netloc=p.netloc.lower(), query=query, fragment=""))
+
+
+def _text_hash(text: str) -> str:
+    """Return a SHA-256 hex digest of whitespace-normalized text for deduplication."""
+    normalized = " ".join(text.split())
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def _scope_prefix(seed: str) -> tuple[str, str]:
@@ -452,6 +470,7 @@ async def crawl(
     queue: deque = deque((canonicalize(u), 0) for u in seed_urls)
     seen = {url for url, _ in queue}
     fetched: set[str] = set()
+    seen_hashes: set[str] = set()
 
     try:
         while queue and len(pages) < max_pages:
@@ -539,6 +558,12 @@ async def crawl(
                 logger.warning("Failed to extract %s: %s", final_url, e)
                 skipped.append(SkippedUrl(url=final_url, stage="extract", reason=_short_reason(e)))
                 continue
+            if page.text.strip():
+                digest = _text_hash(page.text)
+                if digest in seen_hashes:
+                    logger.info("Skipping duplicate content at %s", final_url)
+                    continue
+                seen_hashes.add(digest)
             pages.append(page)
             if page.content_type == "html" and depth < max_depth:
                 for link in extract_links(body, final_url):
@@ -755,8 +780,13 @@ def rank_sections(pages: list[Page], query: str, k: int = 5) -> list[Section]:
     if k <= 0 or not q_tokens:
         return []
     sections: list[Section] = []
+    seen_hashes: set[str] = set()
     for pg in pages:
-        sections.extend(split_sections(pg))
+        for sec in split_sections(pg):
+            digest = _text_hash(sec.text)
+            if digest not in seen_hashes:
+                seen_hashes.add(digest)
+                sections.append(sec)
     if not sections:
         return []
 
