@@ -184,13 +184,26 @@ _HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$", flags=re.MULTILINE)
 
 # Generic heading patterns for extracted PDF text (portal-agnostic):
 # 1) Structural divisions: ARTICLE IV, CHAPTER 12, PART 2 - General, SCHEDULE A, Section 5. Rules
-# 2) Statutory/code sections: § 950-16. Bicycle lanes, 545-1. Definitions
+# 2) Statutory/code sections: § 12-4. Bicycle lanes, 545-1. Definitions
 # 3) Numbered technical headings: 1.1 Purpose, 2.3.1 Data Methodology
 _PDF_TOC_LEADER_RE = re.compile(r"(?:\.\s*){4,}\d+\s*$")
+_PDF_DATE_ONLY_RE = re.compile(
+    r"^(?:"
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"\.?\s+(?:\d{1,2},?\s+)?\d{4}"
+    r"|\d{1,2}\s+"
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"\.?,?\s+\d{4}"
+    r"|\d{4}-\d{2}-\d{2}"
+    r")$",
+    flags=re.IGNORECASE,
+)
 _PDF_DIVISION_HEADING_RE = re.compile(
     r"^(?:ARTICLE|CHAPTER|PART|DIVISION|SCHEDULE|APPENDIX|ANNEX|SECTION|SUBSECTION)\s+"
-    r"(?:[IVXLCDM]+|\d+(?:[.-]\d+)*|[A-Z])"
-    r"(?:\s*$|(?:\s*[:.\-\u2013\u2014]\s*|\s+(?=[A-Z]))[^\n]*)$",
+    r"(?P<id>[IVXLCDM]+|\d+(?:[.-]\d+)*|[A-Z])"
+    r"(?P<rest>\s*$|(?:\s*[:.\-\u2013\u2014]\s*|\s+)[^\n]*)$",
     flags=re.IGNORECASE,
 )
 _PDF_CODE_SECTION_RE = re.compile(
@@ -211,19 +224,32 @@ def _match_pdf_heading(line: str) -> str | None:
     if _PDF_TOC_LEADER_RE.search(stripped):
         return None
 
-    if _PDF_DIVISION_HEADING_RE.match(stripped):
-        # Reject lowercase prose continuations like "Section 12. the owner must..."
-        parts = stripped.split(None, 2)
-        if len(parts) == 3 and parts[2] and parts[2][0].islower():
+    m_div = _PDF_DIVISION_HEADING_RE.match(stripped)
+    if m_div:
+        # Heading keywords must start uppercase (rejects prose like "section a").
+        if not stripped[0].isupper():
             return None
+        div_id = m_div.group("id")
+        if len(div_id) == 1 and div_id.isalpha() and not div_id.isupper():
+            return None
+        rest = m_div.group("rest").lstrip(" \t:.-–—")
+        if rest:
+            # Reject lowercase prose continuations (e.g. "Section 12 - the owner must...").
+            first_alpha = next((ch for ch in rest if ch.isalpha()), None)
+            if first_alpha is not None and first_alpha.islower():
+                return None
         return stripped
 
     m_code = _PDF_CODE_SECTION_RE.match(stripped)
     if m_code:
-        first, second = int(m_code.group(1)), int(m_code.group(2))
-        # Reject year ranges such as "2020-2024 Summary" when no section symbol (§) is present.
-        if not stripped.startswith("\u00a7") and 1900 <= first <= 2100 and 1900 <= second <= 2100:
-            return None
+        first, second, title = int(m_code.group(1)), int(m_code.group(2)), m_code.group(3).strip()
+        if not stripped.startswith("\u00a7"):
+            # Reject year ranges such as "2020-2024 Summary" when no section symbol (§) is present.
+            if 1900 <= first <= 2100 and 1900 <= second <= 2100:
+                return None
+            # Reject running page-header dates such as "12-4 July 30, 2026".
+            if _PDF_DATE_ONLY_RE.match(title):
+                return None
         return stripped
 
     if _PDF_NUMBERED_HEADING_RE.match(stripped):

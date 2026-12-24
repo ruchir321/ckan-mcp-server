@@ -507,7 +507,8 @@ async def ckan_fetch_dataset_docs(
 ) -> dict[str, Any]:
     """
     Fetch the authoritative documentation linked from a dataset's metadata
-    (information_url + links in notes), crawling in-scope subpages.
+    (information_url, links in notes, and documentation PDF resources),
+    crawling in-scope subpages.
 
     Returns each page as Markdown with its source URL plus a `coverage`
     manifest of fetched and skipped URLs, for grounded, citable reading.
