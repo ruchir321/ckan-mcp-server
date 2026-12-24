@@ -542,9 +542,22 @@ async def test_crawl_dedups_tracking_param_urls_and_yields_five_unique_bm25_slot
 
     assert len(result.pages) == 1
     assert result.pages[0].url == base
+    assert result.skipped == []
     hits = ds.rank_sections(result.pages, "revocation of registrations grounds to revoke", k=5)
     assert len(hits) == 5
     assert len({ds._text_hash(h.text) for h in hits}) == 5
+
+
+async def test_crawl_dedups_duplicate_failing_seeds_into_single_skip():
+    base = "https://site.test/docs/missing"
+    tracked = f"{base}?WT.rd_id=dup&utm_source=portal"
+    with aioresponses() as m:
+        m.get(base, status=404)
+        result = await ds.crawl([base, tracked], obey_robots=False, delay=0)
+    assert result.pages == []
+    assert len(result.skipped) == 1
+    assert result.skipped[0].url == base
+    assert result.skipped[0].stage == "fetch"
 
 
 async def test_crawl_dedups_identical_content_across_distinct_urls():
