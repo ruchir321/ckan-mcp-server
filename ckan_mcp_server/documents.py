@@ -846,7 +846,7 @@ _GENERIC_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
     ("bike", "bicycle", "cycling", "cyclist"),
     ("car", "vehicle", "motorist", "automobile"),
     ("tow", "towing", "impound", "removal"),
-    ("heat", "heating", "temperature"),
+    ("heat", "heating", "temperature", "warm"),
     ("bug", "pest", "cockroach", "rodent", "vermin", "infestation"),
     ("food", "restaurant", "dining", "premises", "establishment"),
     ("appeal", "hearing", "tribunal", "dispute", "contest", "fight"),
@@ -871,6 +871,8 @@ def _stem_token(word: str) -> str:
     # Regular plural / 3rd-person singular normalization.
     if len(w) > 4 and w.endswith("ies"):
         w = w[:-3] + "y"
+    elif len(w) > 4 and w.endswith("ied"):
+        w = w[:-3] + "y"
     elif len(w) > 4 and w.endswith("sses"):
         w = w[:-2]
     elif len(w) > 4 and w.endswith(("ches", "shes", "xes", "zes")):
@@ -878,12 +880,16 @@ def _stem_token(word: str) -> str:
     elif len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
         w = w[:-1]
 
-    # Targeted derivational endings that shift stem consonants (revoke/revocation,
-    # register/registration, apply/application).
-    if len(w) > 6 and w.endswith("ocation"):
-        return w[:-7] + "ok"
+    # Targeted derivational/inflectional endings that shift stem consonants
+    # (revoke/revocation, register/registered/registration, apply/application).
+    if len(w) > 8 and w.endswith("vocation"):
+        return w[:-8] + "vok"
     if len(w) > 7 and w.endswith("istration"):
         return w[:-9] + "ist"
+    if len(w) > 7 and w.endswith("istered"):
+        return w[:-7] + "ist"
+    if len(w) > 8 and w.endswith("istering"):
+        return w[:-8] + "ist"
     if len(w) > 6 and w.endswith("ication"):
         return w[:-7] + "y"
 
@@ -903,7 +909,9 @@ def _stem_token(word: str) -> str:
         "alism",
         "ality",
         "ement",
+        "ating",
         "ators",
+        "ated",
         "ator",
         "ance",
         "ence",
@@ -927,6 +935,8 @@ def _stem_token(word: str) -> str:
         "or",
         "ly",
     ):
+        if suffix == "ly" and w.endswith("ply"):
+            continue
         if w.endswith(suffix) and len(w) - len(suffix) >= 3:
             w = w[: -len(suffix)]
             break
@@ -950,7 +960,7 @@ def _tokenize(text: str) -> list[str]:
             continue
         if "-" in raw:
             parts = raw.split("-")
-            # Keep compound identifier (e.g. "950-16") and its parts.
+            # Keep compound identifier (e.g. "12-4") and its parts.
             if any(p.isdigit() for p in parts):
                 tokens.append(raw)
             else:

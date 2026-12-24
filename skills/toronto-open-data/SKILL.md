@@ -64,7 +64,8 @@ with official City of Toronto vocabulary if an initial colloquial query returns 
   include `Visible Minority`, `census glossary`, `Low-Income Measure`, `LIM-AT`,
   `core housing need`, `shelter-cost-to-income`.
 - Traffic and parking bylaws ("bike lane", "towed", "ticket"): include `Chapter 950`,
-  section numbers (e.g. `950-16`, `950-54`, `950-60`), `offences`, `impounding`.
+  section numbers (e.g. `950-201`, `950-503`, `950-602`, `950-1200`, `950-1201`),
+  `offences`, `impounding`.
 - Food and personal service safety: include `DineSafe`, `BodySafe`, `conditional pass`,
   `infraction`, `closed`.
 
