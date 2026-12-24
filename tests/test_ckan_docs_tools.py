@@ -4,6 +4,7 @@ import json
 
 from aioresponses import aioresponses
 from conftest import action_re
+from fastmcp import Client
 
 from ckan_mcp_server import server
 from ckan_mcp_server.documents import CrawlResult, Page, SkippedUrl
@@ -613,3 +614,36 @@ def test_trim_query_coverage_seeds_and_search_envelope_unit_boundaries():
     server._trim_search_envelope_to_budget(tight, target_tight)
     assert server._json_len(tight) == target_tight
     assert tight["query"] == "heating"
+
+
+async def test_dataset_doc_tools_work_end_to_end_via_fastmcp_client(monkeypatch):
+    skipped = [SkippedUrl("https://site.test/bylaw.pdf", "limit", "PDF exceeds 100-page limit")]
+    pages = [
+        Page(
+            "https://site.test/p0",
+            "Rules",
+            "# Revocation\nThe municipality may revoke a registration for violations.",
+            "html",
+        )
+    ]
+    monkeypatch.setattr(
+        server.documents, "gather_dataset_pages", _fake_pages(pages, skipped=skipped, unvisited=1)
+    )
+    with aioresponses() as m:
+        m.get(action_re("package_show"), payload=PACKAGE, repeat=True)
+        async with Client(server.mcp) as client:
+            tools = {t.name: t for t in await client.list_tools()}
+            fetch_desc = tools["ckan_fetch_dataset_docs"].description or ""
+            assert "PDF" in fetch_desc
+            assert "coverage" in fetch_desc
+            r_fetch = await client.call_tool("ckan_fetch_dataset_docs", {"dataset_id": "ds"})
+            r_search = await client.call_tool(
+                "ckan_search_dataset_docs",
+                {"dataset_id": "ds", "query": "cancel permit", "k": 3},
+            )
+
+    fetch_data = json.loads(r_fetch.content[0].text)
+    search_data = json.loads(r_search.content[0].text)
+    assert fetch_data["coverage"]["by_stage"] == {"limit": 1}
+    assert search_data["coverage"]["by_stage"] == {"limit": 1}
+    assert search_data["results"][0]["heading"] == "Revocation"
