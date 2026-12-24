@@ -496,7 +496,7 @@ async def _dataset_doc_seeds(dataset_id: str) -> list[str]:
     if not seeds:
         raise ToolError(
             f"Dataset '{dataset_id}' has no external document links "
-            "(no information_url or links in notes)."
+            "(no information_url, links in notes, or documentation PDF resources)."
         )
     return seeds
 
