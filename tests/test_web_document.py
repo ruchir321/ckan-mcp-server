@@ -37,6 +37,19 @@ async def test_truncates_to_max_chars():
         m.get(URL, status=200, body=SAMPLE_HTML, content_type="text/html")
         result = await server.ckan_read_web_document(url=URL, max_chars=10)
     assert result.endswith("...[Content truncated due to length]...")
+    assert "total_chars" in result
+    assert "ckan_search_dataset_docs" in result
+
+
+async def test_truncates_large_document_within_max_document_chars():
+    big_html = f"<html><body><h1>Bylaw</h1><p>{'a' * 50_000}</p></body></html>"
+    with aioresponses() as m:
+        m.get(URL, status=200, body=big_html, content_type="text/html")
+        result = await server.ckan_read_web_document(url=URL)
+    assert len(result) <= server.MAX_DOCUMENT_CHARS
+    assert "total_chars" in result
+    assert "ckan_search_dataset_docs" in result
+    assert result.endswith("...[Content truncated due to length]...")
 
 
 async def test_failed_fetch_returns_error_string():
