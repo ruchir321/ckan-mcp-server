@@ -68,12 +68,26 @@ def _is_hf_offline() -> bool:
     return os.getenv("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes", "on")
 
 
+def _parse_model_spec(model_spec: str) -> tuple[str, str | None]:
+    """Split an optional `repo_id@revision` spec while preserving local filesystem paths."""
+    spec = model_spec.strip()
+    if not spec or os.path.exists(spec) or "@" not in spec:
+        return spec, None
+    repo_id, revision = spec.rsplit("@", 1)
+    repo_id = repo_id.strip()
+    revision = revision.strip()
+    if repo_id and revision:
+        return repo_id, revision
+    return spec, None
+
+
 class _SentenceTransformerDenseBackend:
     """Lazy SentenceTransformer wrapper (default: lightonai/DenseOn)."""
 
     def __init__(self, model_name: str) -> None:
         self.model_name = model_name
         self._lock = threading.Lock()
+        self._infer_lock = threading.Lock()
         self._model: Any = None
         self._prompts: dict[str, str] = {}
 
@@ -85,12 +99,16 @@ class _SentenceTransformerDenseBackend:
                 return self._model
             from sentence_transformers import SentenceTransformer
 
+            repo_id, revision = _parse_model_spec(self.model_name)
+            load_kwargs: dict[str, Any] = {}
+            if revision is not None:
+                load_kwargs["revision"] = revision
             try:
-                model = SentenceTransformer(self.model_name, local_files_only=True)
+                model = SentenceTransformer(repo_id, local_files_only=True, **load_kwargs)
             except OSError:
                 if _is_hf_offline():
                     raise
-                model = SentenceTransformer(self.model_name)
+                model = SentenceTransformer(repo_id, **load_kwargs)
             prompts = getattr(model, "prompts", None)
             self._prompts = dict(prompts) if isinstance(prompts, dict) else {}
             self._model = model
@@ -106,7 +124,8 @@ class _SentenceTransformerDenseBackend:
         }
         if prompt_name in self._prompts:
             kwargs["prompt_name"] = prompt_name
-        vectors = model.encode(texts, **kwargs)
+        with self._infer_lock:
+            vectors = model.encode(texts, **kwargs)
         if hasattr(vectors, "tolist"):
             vectors = vectors.tolist()
         return [list(map(float, row)) for row in vectors]
@@ -124,6 +143,7 @@ class _CrossEncoderRerankBackend:
     def __init__(self, model_name: str) -> None:
         self.model_name = model_name
         self._lock = threading.Lock()
+        self._infer_lock = threading.Lock()
         self._model: Any = None
 
     def _load(self) -> Any:
@@ -134,12 +154,16 @@ class _CrossEncoderRerankBackend:
                 return self._model
             from sentence_transformers import CrossEncoder
 
+            repo_id, revision = _parse_model_spec(self.model_name)
+            load_kwargs: dict[str, Any] = {}
+            if revision is not None:
+                load_kwargs["revision"] = revision
             try:
-                self._model = CrossEncoder(self.model_name, local_files_only=True)
+                self._model = CrossEncoder(repo_id, local_files_only=True, **load_kwargs)
             except OSError:
                 if _is_hf_offline():
                     raise
-                self._model = CrossEncoder(self.model_name)
+                self._model = CrossEncoder(repo_id, **load_kwargs)
             return self._model
 
     def score(self, query: str, texts: list[str]) -> list[float]:
@@ -147,15 +171,19 @@ class _CrossEncoderRerankBackend:
             return []
         model = self._load()
         pairs = [(query, text) for text in texts]
-        scores = model.predict(pairs, show_progress_bar=False)
+        with self._infer_lock:
+            scores = model.predict(pairs, show_progress_bar=False)
         if hasattr(scores, "tolist"):
             scores = scores.tolist()
+        if isinstance(scores, (int, float)):
+            return [float(scores)]
         return [float(s) for s in scores]
 
 
 _BACKEND_LOCK = threading.Lock()
 _DENSE_BACKENDS: dict[str, DenseBackend] = {}
 _RERANK_BACKENDS: dict[str, RerankBackend] = {}
+_ENCODE_LOCKS: dict[str, threading.Lock] = {}
 
 _EMBED_CACHE_LOCK = threading.Lock()
 # (model_name, content_digest) -> (timestamp, normalized_vector)
@@ -206,6 +234,15 @@ def _get_rerank_backend(model_name: str | None = None) -> RerankBackend:
         return backend
 
 
+def _get_encode_lock(model_name: str) -> threading.Lock:
+    with _BACKEND_LOCK:
+        lock = _ENCODE_LOCKS.get(model_name)
+        if lock is None:
+            lock = threading.Lock()
+            _ENCODE_LOCKS[model_name] = lock
+        return lock
+
+
 def clear_caches() -> None:
     """Reset in-process embedding and model caches (intended for tests)."""
     with _EMBED_CACHE_LOCK:
@@ -213,6 +250,7 @@ def clear_caches() -> None:
     with _BACKEND_LOCK:
         _DENSE_BACKENDS.clear()
         _RERANK_BACKENDS.clear()
+        _ENCODE_LOCKS.clear()
 
 
 def _content_digest(text: str) -> str:
@@ -221,10 +259,15 @@ def _content_digest(text: str) -> str:
 
 
 def _normalize_vector(vec: Sequence[float]) -> list[float]:
-    norm = math.sqrt(sum(v * v for v in vec))
+    values = [float(v) for v in vec]
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError("Dense backend returned non-finite vector component")
+    norm = math.sqrt(sum(v * v for v in values))
+    if not math.isfinite(norm):
+        raise ValueError("Dense backend returned vector with non-finite norm")
     if norm <= 0.0:
-        return [0.0 for _ in vec]
-    return [float(v) / norm for v in vec]
+        return [0.0 for _ in values]
+    return [v / norm for v in values]
 
 
 def _dot(a: Sequence[float], b: Sequence[float]) -> float:
@@ -235,42 +278,67 @@ def _encode_documents_cached(
     texts: list[str],
     backend: DenseBackend,
 ) -> list[list[float]]:
-    """Return normalized document vectors using the 30-minute in-process TTL cache."""
-    now = time.time()
-    digests = [_content_digest(text) for text in texts]
-    vectors: list[list[float] | None] = [None] * len(texts)
-    missing_indices: list[int] = []
-    missing_texts: list[str] = []
+    """Return normalized document vectors using the 30-minute in-process TTL cache.
 
+    Uses a per-model encode lock with double-checked cache lookup so concurrent
+    cold queries on the same dataset encode missing chunks once, and deduplicates
+    identical normalized texts within a single batch.
+    """
+    if not texts:
+        return []
+
+    digests = [_content_digest(text) for text in texts]
+    resolved: dict[str, list[float]] = {}
+
+    now = time.time()
     with _EMBED_CACHE_LOCK:
-        for idx, digest in enumerate(digests):
+        for digest in digests:
+            if digest in resolved:
+                continue
             entry = _EMBED_CACHE.get((backend.model_name, digest))
             if entry is not None and now - entry[0] < EMBED_CACHE_TTL:
-                vectors[idx] = entry[1]
-            else:
-                missing_indices.append(idx)
-                missing_texts.append(texts[idx])
+                resolved[digest] = entry[1]
 
-    if missing_texts:
-        encoded = backend.encode_documents(missing_texts)
-        if len(encoded) != len(missing_texts):
-            raise ValueError(
-                f"Dense backend returned {len(encoded)} vectors for {len(missing_texts)} documents"
-            )
-        normalized = [_normalize_vector(vec) for vec in encoded]
-        now = time.time()
-        with _EMBED_CACHE_LOCK:
-            for idx, vec in zip(missing_indices, normalized, strict=True):
-                vectors[idx] = vec
-                _EMBED_CACHE[(backend.model_name, digests[idx])] = (now, vec)
-            expired = [k for k, v in _EMBED_CACHE.items() if now - v[0] >= EMBED_CACHE_TTL]
-            for k in expired:
-                del _EMBED_CACHE[k]
-            while len(_EMBED_CACHE) > MAX_EMBED_CACHE_ENTRIES:
-                oldest = min(_EMBED_CACHE, key=lambda k: _EMBED_CACHE[k][0])
-                del _EMBED_CACHE[oldest]
+    if len(resolved) < len(set(digests)):
+        encode_lock = _get_encode_lock(backend.model_name)
+        with encode_lock:
+            now = time.time()
+            missing_digests: list[str] = []
+            missing_texts: list[str] = []
+            seen_missing: set[str] = set()
+            with _EMBED_CACHE_LOCK:
+                for text, digest in zip(texts, digests, strict=True):
+                    if digest in resolved or digest in seen_missing:
+                        continue
+                    entry = _EMBED_CACHE.get((backend.model_name, digest))
+                    if entry is not None and now - entry[0] < EMBED_CACHE_TTL:
+                        resolved[digest] = entry[1]
+                    else:
+                        seen_missing.add(digest)
+                        missing_digests.append(digest)
+                        missing_texts.append(text)
 
-    return [vec for vec in vectors if vec is not None]
+            if missing_texts:
+                encoded = backend.encode_documents(missing_texts)
+                if len(encoded) != len(missing_texts):
+                    raise ValueError(
+                        f"Dense backend returned {len(encoded)} vectors for "
+                        f"{len(missing_texts)} documents"
+                    )
+                normalized = [_normalize_vector(vec) for vec in encoded]
+                now = time.time()
+                with _EMBED_CACHE_LOCK:
+                    for digest, vec in zip(missing_digests, normalized, strict=True):
+                        resolved[digest] = vec
+                        _EMBED_CACHE[(backend.model_name, digest)] = (now, vec)
+                    expired = [k for k, v in _EMBED_CACHE.items() if now - v[0] >= EMBED_CACHE_TTL]
+                    for k in expired:
+                        del _EMBED_CACHE[k]
+                    while len(_EMBED_CACHE) > MAX_EMBED_CACHE_ENTRIES:
+                        oldest = min(_EMBED_CACHE, key=lambda k: _EMBED_CACHE[k][0])
+                        del _EMBED_CACHE[oldest]
+
+    return [resolved[digest] for digest in digests]
 
 
 def _lexical_rank(lexical_scores: Sequence[float], limit: int) -> list[int]:
@@ -315,7 +383,7 @@ def rrf_fuse(
 
     ordered = sorted(
         scores,
-        key=lambda idx: (-scores[idx], -dense_scores[idx], -lexical_scores[idx], idx),
+        key=lambda idx: (-scores[idx], -lexical_scores[idx], -dense_scores[idx], idx),
     )
     return ordered[:limit]
 
@@ -381,6 +449,8 @@ def select_indices(
             raise ValueError(
                 f"Reranker returned {len(rerank_scores)} scores for {len(fused)} candidates"
             )
+        if not all(math.isfinite(s) for s in rerank_scores):
+            raise ValueError("Reranker returned non-finite score")
     except Exception as exc:
         logger.warning(
             "Local reranker unavailable (%s); falling back to hybrid RRF results",
