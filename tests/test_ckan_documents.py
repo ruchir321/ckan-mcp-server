@@ -79,6 +79,58 @@ def test_discover_doc_urls_empty():
     assert ds.discover_doc_urls({"notes": "no links here"}) == []
 
 
+def test_discover_doc_urls_includes_documentation_pdf_resources():
+    pkg = {
+        "information_url": "https://x.test/overview/",
+        "notes": "See https://x.test/docs/readme.pdf",
+        "resources": [
+            {
+                "name": "Trips Data 2024",
+                "format": "CSV",
+                "url": "https://x.test/data/readme_trips.csv",
+            },
+            {
+                "name": "Tile Locator Map",
+                "format": "PDF",
+                "url": "https://x.test/maps/tile_locator_map.pdf",
+            },
+            {
+                "name": "Trips and Summary Readme",
+                "format": "PDF",
+                "url": "https://x.test/files/trips_and_summary_readme.pdf",
+            },
+            {
+                "name": "XML Feed Specification",
+                "description": "Technical documentation for feed fields.",
+                "format": "PDF",
+                "url": "https://x.test/files/feed_v1.pdf",
+            },
+            {
+                "name": "Field Data Dictionary",
+                "format": "",
+                "url": "https://x.test/files/data_dictionary.pdf",
+            },
+            {
+                "name": "Duplicate Readme",
+                "format": "PDF",
+                "url": "https://x.test/docs/readme.pdf?utm_source=portal",
+            },
+        ],
+    }
+    urls = ds.discover_doc_urls(pkg)
+    assert urls == [
+        "https://x.test/overview/",
+        "https://x.test/docs/readme.pdf",
+        "https://x.test/files/trips_and_summary_readme.pdf",
+        "https://x.test/files/feed_v1.pdf",
+        "https://x.test/files/data_dictionary.pdf",
+    ]
+    assert ds.discover_doc_urls(pkg, include_resource_docs=False) == [
+        "https://x.test/overview/",
+        "https://x.test/docs/readme.pdf",
+    ]
+
+
 def test_html_to_markdown_strips_boilerplate():
     html = "<nav>menu</nav><h1>Title</h1><p>Body text.</p><script>x()</script><footer>f</footer>"
     md = ds.html_to_markdown(html)
@@ -188,6 +240,58 @@ def test_rank_sections_term_in_all_sections_still_returns():
     ]
     results = ds.rank_sections(pages, "heat", k=5)
     assert len(results) >= 1
+
+
+def test_split_sections_detects_generic_pdf_headings_and_rejects_false_positives():
+    pdf_text = "\n".join(
+        [
+            "CHAPTER 950",
+            "Traffic and Parking",
+            "§ 950-16. Bicycle lanes ....................... 14",
+            "ARTICLE IV - Traffic Control",
+            "General rules apply across designated streets.",
+            "Section 12 of the bylaw states that signage must remain visible.",
+            "§ 950-16. Bicycle lanes.",
+            "No person shall drive a motor vehicle in a designated bicycle lane.",
+            "950-16 July 30, 2026",
+            "B. Exceptions apply for emergency vehicles entering the lane.",
+            "Section 12 - the owner must comply with posted curb signs.",
+            "section a",
+            "2020-2024 Summary figures appear in the annual annex.",
+            "416-392-2489 Contact desk for inquiries.",
+            "950-54. Towing of vehicles.",
+            "An officer may order the towing and impounding of an illegally parked vehicle.",
+            "950-54 January 15, 2025",
+            "D. Impounded vehicles are released upon payment of towing fees.",
+            "950-60. Offences.",
+            "Every person who contravenes a provision is guilty of an offence.",
+            "1.1 Methodology and Scope",
+            "3.5 million trips were recorded during the observation window.",
+            "APPENDIX A: Definitions",
+            "Highway includes a common and public highway.",
+        ]
+    )
+    page = Page("https://site.test/1184_950.pdf", "1184_950.pdf", pdf_text, "pdf")
+    secs = ds.split_sections(page)
+    headings = [s.heading for s in secs]
+    assert headings == [
+        "CHAPTER 950",
+        "ARTICLE IV - Traffic Control",
+        "§ 950-16. Bicycle lanes.",
+        "950-54. Towing of vehicles.",
+        "950-60. Offences.",
+        "1.1 Methodology and Scope",
+        "APPENDIX A: Definitions",
+    ]
+    hits = ds.rank_sections([page], "bicycle lane motor vehicle", k=1)
+    assert len(hits) == 1
+    assert hits[0].heading == "§ 950-16. Bicycle lanes."
+
+
+def test_split_sections_does_not_apply_pdf_heading_heuristic_to_html():
+    page = Page("https://site.test/doc", "Overview", "950-16. Bicycle lanes.\nBody text.", "html")
+    secs = ds.split_sections(page)
+    assert [s.heading for s in secs] == ["Overview"]
 
 
 def test_split_sections_chunks_long_bodies():

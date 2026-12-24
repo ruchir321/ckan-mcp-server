@@ -182,6 +182,81 @@ def extract_links(html: str, base_url: str) -> list[str]:
 _MD_LINK_INLINE = re.compile(r"\[([^\]]+)\]\((?:https?://)?[^)\s]+\)")
 _HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$", flags=re.MULTILINE)
 
+# Generic heading patterns for extracted PDF text (portal-agnostic):
+# 1) Structural divisions: ARTICLE IV, CHAPTER 12, PART 2 - General, SCHEDULE A, Section 5. Rules
+# 2) Statutory/code sections: § 12-4. Bicycle lanes, 545-1. Definitions
+# 3) Numbered technical headings: 1.1 Purpose, 2.3.1 Data Methodology
+_PDF_TOC_LEADER_RE = re.compile(r"(?:\.\s*){4,}\d+\s*$")
+_PDF_DATE_ONLY_RE = re.compile(
+    r"^(?:"
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"\.?\s+(?:\d{1,2},?\s+)?\d{4}"
+    r"|\d{1,2}\s+"
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"\.?,?\s+\d{4}"
+    r"|\d{4}-\d{2}-\d{2}"
+    r")$",
+    flags=re.IGNORECASE,
+)
+_PDF_DIVISION_HEADING_RE = re.compile(
+    r"^(?:ARTICLE|CHAPTER|PART|DIVISION|SCHEDULE|APPENDIX|ANNEX|SECTION|SUBSECTION)\s+"
+    r"(?P<id>[IVXLCDM]+|\d+(?:[.-]\d+)*|[A-Z])"
+    r"(?P<rest>\s*$|(?:\s*[:.\-\u2013\u2014]\s*|\s+)[^\n]*)$",
+    flags=re.IGNORECASE,
+)
+_PDF_CODE_SECTION_RE = re.compile(
+    r"^(?:\u00a7+\s*)?(\d{1,4})-(\d{1,4})(?:\.\d+)?[A-Za-z]?\.?\s+([A-Z\"'(\u201c][^\n]*)$"
+)
+_PDF_NUMBERED_HEADING_RE = re.compile(r"^\d{1,2}\.\d{1,2}(?:\.\d{1,2})?\.?\s+([A-Z][^\n]*)$")
+_MAX_PDF_HEADING_CHARS = 120
+_MAX_PDF_HEADING_WORDS = 16
+
+
+def _match_pdf_heading(line: str) -> str | None:
+    """Detect a generic section or article heading line in extracted PDF text."""
+    stripped = " ".join(line.split())
+    if not stripped or len(stripped) > _MAX_PDF_HEADING_CHARS:
+        return None
+    if len(stripped.split()) > _MAX_PDF_HEADING_WORDS:
+        return None
+    if _PDF_TOC_LEADER_RE.search(stripped):
+        return None
+
+    m_div = _PDF_DIVISION_HEADING_RE.match(stripped)
+    if m_div:
+        # Heading keywords must start uppercase (rejects prose like "section a").
+        if not stripped[0].isupper():
+            return None
+        div_id = m_div.group("id")
+        if len(div_id) == 1 and div_id.isalpha() and not div_id.isupper():
+            return None
+        rest = m_div.group("rest").lstrip(" \t:.-–—")
+        if rest:
+            # Reject lowercase prose continuations (e.g. "Section 12 - the owner must...").
+            first_alpha = next((ch for ch in rest if ch.isalpha()), None)
+            if first_alpha is not None and first_alpha.islower():
+                return None
+        return stripped
+
+    m_code = _PDF_CODE_SECTION_RE.match(stripped)
+    if m_code:
+        first, second, title = int(m_code.group(1)), int(m_code.group(2)), m_code.group(3).strip()
+        if not stripped.startswith("\u00a7"):
+            # Reject year ranges such as "2020-2024 Summary" when no section symbol (§) is present.
+            if 1900 <= first <= 2100 and 1900 <= second <= 2100:
+                return None
+            # Reject running page-header dates such as "12-4 July 30, 2026".
+            if _PDF_DATE_ONLY_RE.match(title):
+                return None
+        return stripped
+
+    if _PDF_NUMBERED_HEADING_RE.match(stripped):
+        return stripped
+
+    return None
+
 
 def _clean_heading(text: str) -> str:
     """Flatten inline markdown links in a heading to their visible text.
@@ -205,16 +280,54 @@ def _title_from_url(url: str) -> str:
 # --- URL discovery & scoping ---
 
 _URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
+_RESOURCE_DOC_KEYWORDS_RE = re.compile(
+    r"(?:^|[\s_\-/.,(])("
+    r"readme|read[\s_-]?me|dictionary|methodology|glossary|guide|manual|"
+    r"document(?:ation)?|docs?|codebook|spec(?:ification)?|schema|reference|"
+    r"by[\s_-]?law|ordinance|regulation|policy|standard|metadata|notes|"
+    r"instructions|overview|definitions?|legend|handbook|faq"
+    r")(?:$|[\s_\-/.,)])",
+    flags=re.IGNORECASE,
+)
 
 
-def discover_doc_urls(package: dict) -> list[str]:
-    """Pull candidate document URLs from a CKAN package: information_url + notes links."""
+def _is_doc_pdf_resource(resource: dict) -> bool:
+    """Return True when a CKAN resource looks like a documentation PDF (README/dictionary/etc.)."""
+    url = (resource.get("url") or "").strip()
+    if not url:
+        return False
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    fmt = (resource.get("format") or "").strip().lower()
+    is_pdf = fmt == "pdf" or parsed.path.lower().endswith(".pdf")
+    if not is_pdf:
+        return False
+    filename = parsed.path.rsplit("/", 1)[-1]
+    haystack = " ".join(
+        str(part) for part in (resource.get("name"), resource.get("description"), filename) if part
+    )
+    return bool(_RESOURCE_DOC_KEYWORDS_RE.search(haystack))
+
+
+def discover_doc_urls(package: dict, include_resource_docs: bool = True) -> list[str]:
+    """Pull candidate document URLs from a CKAN package.
+
+    Collects `information_url`, links inside `notes`, and (when
+    `include_resource_docs=True`) PDF resources whose name, description, or
+    filename indicates documentation (README, data dictionary, methodology, etc.).
+    """
     urls: list[str] = []
     info_url = package.get("information_url")
     if info_url:
         urls.append(info_url)
     notes = package.get("notes") or ""
     urls.extend(u.rstrip(".,;:") for u in _URL_RE.findall(notes))
+
+    if include_resource_docs:
+        for resource in package.get("resources") or []:
+            if isinstance(resource, dict) and _is_doc_pdf_resource(resource):
+                urls.append(resource["url"].strip())
 
     seen, ordered = set(), []
     for u in urls:
@@ -755,8 +868,15 @@ def split_sections(page: Page) -> list[Section]:
             flush()
             heading = _clean_heading(m.group(1))
             buf = []
-        else:
-            buf.append(line)
+            continue
+        if page.content_type == "pdf":
+            pdf_heading = _match_pdf_heading(line)
+            if pdf_heading:
+                flush()
+                heading = pdf_heading
+                buf = []
+                continue
+        buf.append(line)
     flush()
     return sections
 

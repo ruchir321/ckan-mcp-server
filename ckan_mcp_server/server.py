@@ -496,7 +496,7 @@ async def _dataset_doc_seeds(dataset_id: str) -> list[str]:
     if not seeds:
         raise ToolError(
             f"Dataset '{dataset_id}' has no external document links "
-            "(no information_url or links in notes)."
+            "(no information_url, links in notes, or documentation PDF resources)."
         )
     return seeds
 
@@ -507,7 +507,8 @@ async def ckan_fetch_dataset_docs(
 ) -> dict[str, Any]:
     """
     Fetch the authoritative documentation linked from a dataset's metadata
-    (information_url + links in notes), crawling in-scope subpages.
+    (information_url, links in notes, and documentation PDF resources),
+    crawling in-scope subpages.
 
     Returns each page as Markdown with its source URL plus a `coverage`
     manifest of fetched and skipped URLs, for grounded, citable reading.
