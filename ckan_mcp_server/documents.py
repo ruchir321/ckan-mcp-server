@@ -743,15 +743,268 @@ async def gather_dataset_pages(
 
 # --- Tier 1 retrieval ---
 
-_TOKEN_RE = re.compile(r"\w+")
+_TOKEN_RE = re.compile(r"\w+(?:-\w+)*")
 # Cap on a section's length before it is chunked on paragraph boundaries. Keeping
 # sections small grows the retrieval corpus, which (a) restores meaningful BM25 IDF
 # on tiny per-dataset docs and (b) yields tighter, more quotable citations.
 MAX_SECTION_CHARS = 1200
 
+_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "can",
+        "do",
+        "does",
+        "for",
+        "from",
+        "get",
+        "have",
+        "how",
+        "i",
+        "if",
+        "in",
+        "is",
+        "it",
+        "its",
+        "may",
+        "much",
+        "my",
+        "of",
+        "on",
+        "or",
+        "should",
+        "that",
+        "the",
+        "their",
+        "they",
+        "this",
+        "to",
+        "was",
+        "we",
+        "what",
+        "when",
+        "where",
+        "who",
+        "why",
+        "will",
+        "with",
+        "you",
+        "your",
+    }
+)
+
+_SPELLING_EQUIV = {
+    "offence": "offense",
+    "offences": "offenses",
+    "licence": "license",
+    "licences": "licenses",
+    "licencing": "licensing",
+    "licenced": "licensed",
+    "neighbourhood": "neighborhood",
+    "neighbourhoods": "neighborhoods",
+    "colour": "color",
+    "colours": "colors",
+    "organisation": "organization",
+    "organisations": "organizations",
+    "centre": "center",
+    "centres": "centers",
+    "metre": "meter",
+    "metres": "meters",
+    "programme": "program",
+    "programmes": "programs",
+    "cancelled": "canceled",
+    "cancelling": "canceling",
+    "storey": "story",
+    "storeys": "stories",
+    "by-law": "bylaw",
+    "by-laws": "bylaws",
+}
+
+# Portal-agnostic English synonym groups for open-data, regulatory, and census queries.
+# Query expansion applies a lower weight than direct/stemmed query terms so exact
+# terminology always ranks above synonym-only matches.
+_GENERIC_SYNONYM_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("cancel", "revoke", "suspend", "terminate", "withdraw"),
+    ("permit", "registration", "license", "certificate", "authorization"),
+    ("landlord", "owner", "operator", "property manager"),
+    ("tenant", "renter", "occupant", "resident"),
+    ("host", "operator", "provider", "owner"),
+    ("inspection", "evaluation", "audit", "assessment", "review"),
+    ("fail", "bad", "poor", "low", "below", "threshold", "deficient", "noncompliance"),
+    ("tax", "levy", "rate", "remit", "remittance", "fee", "charge"),
+    ("owe", "remit", "pay", "collect", "due"),
+    ("fine", "penalty", "offense", "violation", "ticket", "sanction", "prosecution"),
+    ("rule", "bylaw", "regulation", "requirement", "standard", "provision", "ordinance"),
+    ("racialized", "visible minority", "minority", "ethnicity", "ethnic"),
+    ("bike", "bicycle", "cycling", "cyclist"),
+    ("car", "vehicle", "motorist", "automobile"),
+    ("tow", "towing", "impound", "removal"),
+    ("heat", "heating", "temperature"),
+    ("bug", "pest", "cockroach", "rodent", "vermin", "infestation"),
+    ("food", "restaurant", "dining", "premises", "establishment"),
+    ("appeal", "hearing", "tribunal", "dispute", "contest", "fight"),
+    ("privacy", "confidential", "suppress", "suppression", "hidden", "redact"),
+    ("affordable", "affordability", "shelter cost", "housing need", "low income"),
+    ("missing", "gap", "outage", "broken", "breaks", "unavailable", "flag"),
+    ("counter", "sensor", "detector", "monitor"),
+    ("noise", "sound", "decibel", "disturbance"),
+    ("garbage", "waste", "trash", "recycling"),
+)
+
+_SYNONYM_WEIGHT = 0.35
+_DOUBLE_CONSONANTS = frozenset("bdgklmnprt")
+
+
+def _stem_token(word: str) -> str:
+    """Lightweight, deterministic English morphological normalizer (zero dependencies)."""
+    w = _SPELLING_EQUIV.get(word, word)
+    if len(w) <= 3 or w.isdigit():
+        return w
+
+    # Regular plural / 3rd-person singular normalization.
+    if len(w) > 4 and w.endswith("ies"):
+        w = w[:-3] + "y"
+    elif len(w) > 4 and w.endswith("sses"):
+        w = w[:-2]
+    elif len(w) > 4 and w.endswith(("ches", "shes", "xes", "zes")):
+        w = w[:-2]
+    elif len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+        w = w[:-1]
+
+    # Targeted derivational endings that shift stem consonants (revoke/revocation,
+    # register/registration, apply/application).
+    if len(w) > 6 and w.endswith("ocation"):
+        return w[:-7] + "ok"
+    if len(w) > 7 and w.endswith("istration"):
+        return w[:-9] + "ist"
+    if len(w) > 6 and w.endswith("ication"):
+        return w[:-7] + "y"
+
+    # Common derivational and inflectional suffixes (longest first).
+    for suffix in (
+        "ization",
+        "isation",
+        "ability",
+        "ibility",
+        "ational",
+        "fulness",
+        "ousness",
+        "iveness",
+        "ation",
+        "ition",
+        "ative",
+        "alism",
+        "ality",
+        "ement",
+        "ators",
+        "ator",
+        "ance",
+        "ence",
+        "ment",
+        "ness",
+        "able",
+        "ible",
+        "less",
+        "ally",
+        "ing",
+        "ion",
+        "ate",
+        "ize",
+        "ise",
+        "ful",
+        "ous",
+        "ive",
+        "ity",
+        "ed",
+        "er",
+        "or",
+        "ly",
+    ):
+        if w.endswith(suffix) and len(w) - len(suffix) >= 3:
+            w = w[: -len(suffix)]
+            break
+
+    # Collapse doubled trailing consonant after suffix removal (e.g. cancelled -> cancel).
+    if len(w) >= 4 and w[-1] == w[-2] and w[-1] in _DOUBLE_CONSONANTS:
+        w = w[:-1]
+
+    # Strip silent trailing 'e' only on longer stems to avoid 4-letter collisions (rate/rat).
+    if len(w) > 4 and w.endswith("e"):
+        w = w[:-1]
+    return w
+
 
 def _tokenize(text: str) -> list[str]:
-    return _TOKEN_RE.findall(text.lower())
+    """Tokenize and morphologically normalize text for BM25 indexing and querying."""
+    tokens: list[str] = []
+    for raw in _TOKEN_RE.findall(text.lower()):
+        if raw in _SPELLING_EQUIV:
+            tokens.append(_stem_token(_SPELLING_EQUIV[raw]))
+            continue
+        if "-" in raw:
+            parts = raw.split("-")
+            # Keep compound identifier (e.g. "950-16") and its parts.
+            if any(p.isdigit() for p in parts):
+                tokens.append(raw)
+            else:
+                joined = "".join(parts)
+                if joined in _SPELLING_EQUIV:
+                    tokens.append(_stem_token(joined))
+            for part in parts:
+                if part:
+                    tokens.append(_stem_token(part))
+        else:
+            tokens.append(_stem_token(raw))
+    return tokens
+
+
+def _build_synonym_index() -> dict[str, set[str]]:
+    index: dict[str, set[str]] = {}
+    for group in _GENERIC_SYNONYM_GROUPS:
+        group_tokens: set[str] = set()
+        single_stems: set[str] = set()
+        for entry in group:
+            stems = _tokenize(entry)
+            group_tokens.update(stems)
+            if len(stems) == 1:
+                single_stems.add(stems[0])
+        for stem in single_stems:
+            index.setdefault(stem, set()).update(group_tokens - {stem})
+    return index
+
+
+_SYNONYM_INDEX = _build_synonym_index()
+
+
+def _expand_query_weights(query: str) -> dict[str, float]:
+    """Return weighted normalized query terms (1.0 for direct terms, lower for synonyms)."""
+    raw_tokens = _TOKEN_RE.findall(query.lower())
+    direct_tokens = _tokenize(query)
+    if not direct_tokens:
+        return {}
+
+    weights: dict[str, float] = {}
+    for tok in direct_tokens:
+        weights[tok] = 1.0
+
+    # Expand non-stopword query terms using generic portal-agnostic synonyms.
+    for raw in raw_tokens:
+        if raw in _STOPWORDS:
+            continue
+        for stem in _tokenize(raw):
+            if stem in _STOPWORDS:
+                continue
+            for syn in _SYNONYM_INDEX.get(stem, ()):
+                if syn not in weights:
+                    weights[syn] = _SYNONYM_WEIGHT
+    return weights
 
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -883,12 +1136,12 @@ def split_sections(page: Page) -> list[Section]:
 
 def _bm25_scores(
     corpus: list[list[str]],
-    query: list[str],
+    query: list[str] | dict[str, float],
     k1: float = 1.5,
     b: float = 0.75,
     epsilon: float = 0.25,
 ) -> list[float]:
-    """BM25 Okapi scores, matching rank_bm25.BM25Okapi 0.2.2."""
+    """BM25 Okapi scores, matching rank_bm25.BM25Okapi 0.2.2 with optional term weights."""
     n_docs = len(corpus)
     avgdl = sum(len(d) for d in corpus) / n_docs
     freqs = [Counter(d) for d in corpus]
@@ -896,17 +1149,24 @@ def _bm25_scores(
     idf = {t: math.log(n_docs - n + 0.5) - math.log(n + 0.5) for t, n in df.items()}
     floor = epsilon * (sum(idf.values()) / len(idf))
     idf = {t: (floor if v < 0 else v) for t, v in idf.items()}
+    weighted_terms = list(query.items()) if isinstance(query, dict) else [(t, 1.0) for t in query]
     scores = []
     for d, f in zip(corpus, freqs, strict=True):
         norm = k1 * (1 - b + b * len(d) / avgdl)
-        scores.append(sum(idf.get(t, 0.0) * f[t] * (k1 + 1) / (f[t] + norm) for t in query))
+        scores.append(
+            sum(
+                w * idf.get(t, 0.0) * f[t] * (k1 + 1) / (f[t] + norm)
+                for t, w in weighted_terms
+                if f[t]
+            )
+        )
     return scores
 
 
 def rank_sections(pages: list[Page], query: str, k: int = 5) -> list[Section]:
     """Return the top-k sections most relevant to `query` via BM25 (score > 0)."""
-    q_tokens = _tokenize(query)
-    if k <= 0 or not q_tokens:
+    q_weights = _expand_query_weights(query)
+    if k <= 0 or not q_weights:
         return []
     sections: list[Section] = []
     seen_hashes: set[str] = set()
@@ -925,14 +1185,13 @@ def rank_sections(pages: list[Page], query: str, k: int = 5) -> list[Section]:
     if not tokenized:
         return []
     sections, corpus = zip(*tokenized, strict=True)
-    scores = _bm25_scores(list(corpus), q_tokens)
+    scores = _bm25_scores(list(corpus), q_weights)
 
     # BM25's IDF goes to zero on tiny corpora (a term present in most/all docs),
     # which would wrongly drop everything for a single short page. Fall back to a
-    # plain query-term overlap count so small per-dataset corpora still retrieve.
+    # weighted query-term overlap count so small per-dataset corpora still retrieve.
     if not scores or max(scores) <= 0:
-        q_set = set(q_tokens)
-        scores = [sum(1 for tok in doc if tok in q_set) for doc in corpus]
+        scores = [sum(q_weights.get(tok, 0.0) for tok in doc) for doc in corpus]
 
     ranked = sorted(zip(scores, sections, strict=True), key=lambda t: t[0], reverse=True)
     return [s for score, s in ranked[:k] if score > 0]
