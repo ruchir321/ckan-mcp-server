@@ -33,6 +33,8 @@ import markdownify
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
 
+from . import retrieval
+
 logger = logging.getLogger("mcp-ckan-server.scraper")
 
 USER_AGENT = "MCP-CKAN-Server"
@@ -1173,8 +1175,22 @@ def _bm25_scores(
     return scores
 
 
-def rank_sections(pages: list[Page], query: str, k: int = 5) -> list[Section]:
-    """Return the top-k sections most relevant to `query` via BM25 (score > 0)."""
+def rank_sections(
+    pages: list[Page],
+    query: str,
+    k: int = 5,
+    *,
+    mode: str | None = None,
+    dense_backend: retrieval.DenseBackend | None = None,
+    rerank_backend: retrieval.RerankBackend | None = None,
+) -> list[Section]:
+    """Return the top-k sections most relevant to `query`.
+
+    Defaults to zero-dependency BM25 (`lexical`). When `CKAN_RETRIEVAL_MODE`
+    (or `mode`) is `hybrid` or `hybrid-rerank`, fuses BM25 with local dense
+    embeddings via RRF (top 20 candidates) and optionally cross-encoder reranks
+    those candidates, falling back cleanly to lexical BM25 when unavailable.
+    """
     q_weights = _expand_query_weights(query)
     if k <= 0 or not q_weights:
         return []
@@ -1203,5 +1219,20 @@ def rank_sections(pages: list[Page], query: str, k: int = 5) -> list[Section]:
     if not scores or max(scores) <= 0:
         scores = [sum(q_weights.get(tok, 0.0) for tok in doc) for doc in corpus]
 
-    ranked = sorted(zip(scores, sections, strict=True), key=lambda t: t[0], reverse=True)
-    return [s for score, s in ranked[:k] if score > 0]
+    section_list = list(sections)
+    resolved_mode = retrieval.get_retrieval_mode(mode)
+    if resolved_mode == retrieval.RETRIEVAL_MODE_LEXICAL:
+        ranked = sorted(zip(scores, section_list, strict=True), key=lambda t: t[0], reverse=True)
+        return [s for score, s in ranked[:k] if score > 0]
+
+    texts = [f"{s.heading}\n{s.text}" if s.heading else s.text for s in section_list]
+    indices = retrieval.select_indices(
+        texts,
+        scores,
+        query,
+        k,
+        mode=resolved_mode,
+        dense_backend=dense_backend,
+        rerank_backend=rerank_backend,
+    )
+    return [section_list[i] for i in indices]
