@@ -607,32 +607,99 @@ def _tokenize(text: str) -> list[str]:
     return _TOKEN_RE.findall(text.lower())
 
 
-def _emit_sections(url: str, heading: str, body: str) -> list[Section]:
-    """Turn a heading's body into one or more Sections.
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
-    Short bodies stay whole; long bodies are packed into chunks of <= ~MAX_SECTION_CHARS
-    on blank-line paragraph boundaries (never splitting mid-paragraph)."""
+
+def _pack_units(units: list[str], sep: str, limit: int) -> list[str]:
+    """Greedily pack non-empty units with `sep` so each output is <= `limit` chars.
+
+    Any single unit already exceeding `limit` is yielded as-is for a finer splitter.
+    """
+    out: list[str] = []
+    buf: list[str] = []
+    size = 0
+    sep_len = len(sep)
+    for unit in units:
+        if not unit:
+            continue
+        if len(unit) > limit:
+            if buf:
+                out.append(sep.join(buf))
+                buf, size = [], 0
+            out.append(unit)
+            continue
+        added = (sep_len if buf else 0) + len(unit)
+        if buf and size + added > limit:
+            out.append(sep.join(buf))
+            buf, size = [unit], len(unit)
+        else:
+            buf.append(unit)
+            size += added
+    if buf:
+        out.append(sep.join(buf))
+    return out
+
+
+def _split_oversized_text(text: str, limit: int) -> list[str]:
+    """Split a paragraph exceeding `limit` on line, sentence, word, then char boundaries."""
+    if len(text) <= limit:
+        return [text]
+
+    # 1. Line boundaries (tables, bullet lists without blank lines).
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    pieces = _pack_units(lines, "\n", limit) if len(lines) > 1 else [text]
+
+    # 2. Sentence boundaries.
+    after_sentences: list[str] = []
+    for piece in pieces:
+        if len(piece) <= limit:
+            after_sentences.append(piece)
+        else:
+            sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(piece) if s.strip()]
+            after_sentences.extend(
+                _pack_units(sentences, " ", limit) if len(sentences) > 1 else [piece]
+            )
+
+    # 3. Word boundaries, then hard character slice for unbroken tokens.
+    final: list[str] = []
+    for piece in after_sentences:
+        if len(piece) <= limit:
+            final.append(piece)
+            continue
+        words = piece.split()
+        packed = _pack_units(words, " ", limit) if len(words) > 1 else [piece]
+        for wpiece in packed:
+            if len(wpiece) <= limit:
+                final.append(wpiece)
+            else:
+                for start in range(0, len(wpiece), limit):
+                    final.append(wpiece[start : start + limit])
+    return final
+
+
+def _emit_sections(url: str, heading: str, body: str) -> list[Section]:
+    """Turn a heading's body into one or more Sections, each <= MAX_SECTION_CHARS.
+
+    Short bodies stay whole; long bodies pack on blank-line paragraph boundaries,
+    falling back to line, sentence, word, and character splits for oversized paragraphs.
+    """
     body = body.strip()
     if not body:
         return []
     if len(body) <= MAX_SECTION_CHARS:
         return [Section(url, heading, body)]
 
-    out: list[Section] = []
-    chunk: list[str] = []
-    size = 0
+    units: list[str] = []
     for para in re.split(r"\n\s*\n", body):
         para = para.strip()
         if not para:
             continue
-        if chunk and size + len(para) > MAX_SECTION_CHARS:
-            out.append(Section(url, heading, "\n\n".join(chunk)))
-            chunk, size = [], 0
-        chunk.append(para)
-        size += len(para)
-    if chunk:
-        out.append(Section(url, heading, "\n\n".join(chunk)))
-    return out
+        if len(para) <= MAX_SECTION_CHARS:
+            units.append(para)
+        else:
+            units.extend(_split_oversized_text(para, MAX_SECTION_CHARS))
+
+    return [Section(url, heading, text) for text in _pack_units(units, "\n\n", MAX_SECTION_CHARS)]
 
 
 def split_sections(page: Page) -> list[Section]:
