@@ -482,7 +482,17 @@ async def crawl(
 ) -> CrawlResult:
     """Breadth-first crawl scoped to each seed's host + path prefix."""
     _validate_crawl_bounds(max_pages, max_depth)
-    prefixes = [_scope_prefix(s) for s in seed_urls]
+    prefixes: list[tuple[str, str]] = []
+    queue: deque = deque()
+    seen: set[str] = set()
+    for raw_seed in seed_urls:
+        c = canonicalize(raw_seed)
+        prefix = _scope_prefix(c)
+        if prefix not in prefixes:
+            prefixes.append(prefix)
+        if c not in seen:
+            seen.add(c)
+            queue.append((c, 0))
     own_session = session is None
     if own_session:
         session = create_safe_session()
@@ -490,8 +500,6 @@ async def crawl(
     pages: list[Page] = []
     skipped: list[SkippedUrl] = []
     robots_cache: dict = {}
-    queue: deque = deque((canonicalize(u), 0) for u in seed_urls)
-    seen = {url for url, _ in queue}
     fetched: set[str] = set()
     seen_hashes: set[str] = set()
 
@@ -623,7 +631,7 @@ async def gather_dataset_pages(
     A cached crawl serves any request for the same or fewer pages, and only one
     crawl per key runs at a time."""
     _validate_crawl_bounds(max_pages, max_depth)
-    key = (tuple(sorted(canonicalize(u) for u in seed_urls)), max_depth)
+    key = (tuple(sorted({canonicalize(u) for u in seed_urls})), max_depth)
     lock = _CACHE_LOCKS.setdefault(key, asyncio.Lock())
     async with lock:
         cached = _CACHE.get(key)
