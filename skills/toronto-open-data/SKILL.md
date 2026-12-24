@@ -43,11 +43,30 @@ When a question turns on a rule, threshold, eligibility, definition, or any lega
 
 > **Answer only from the passages returned by `ckan_search_dataset_docs` (or
 > `ckan_fetch_dataset_docs`). Quote the relevant text verbatim, and cite its source URL.
-> If nothing relevant is returned, say the source does not cover it — do not guess.**
+> Check `coverage` (`skipped`, `by_stage`, `skipped_urls`) before concluding a rule is
+> absent; if a governing bylaw PDF exceeded the page limit or returned HTTP 403/404,
+> report that coverage gap instead of claiming the source does not cover it.**
 
 This is the project's anti-hallucination guarantee: civic/legal answers must be traceable to
 a City of Toronto document. Use the model's citation capability to attach the source URL to
 quoted claims.
+
+### Toronto document query phrasing
+
+When searching Toronto documentation with `ckan_search_dataset_docs`, pair everyday terms
+with official City of Toronto vocabulary if an initial colloquial query returns weak hits:
+
+- Short-term rentals ("Airbnb", "host tax", "cancel permit"): include `short-term rental`,
+  `registration`, `revocation`, `operator`, `Municipal Accommodation Tax`, `MAT`, `remit`.
+- Apartment standards ("landlord bad inspection", "failing building"): include `RentSafeTO`,
+  `evaluation score`, `audit`, `building owner`, `follow-up`, `50%`.
+- Census and neighbourhood profiles ("racialized group", "poverty", "unaffordable rent"):
+  include `Visible Minority`, `census glossary`, `Low-Income Measure`, `LIM-AT`,
+  `core housing need`, `shelter-cost-to-income`.
+- Traffic and parking bylaws ("bike lane", "towed", "ticket"): include `Chapter 950`,
+  section numbers (e.g. `950-16`, `950-54`, `950-60`), `offences`, `impounding`.
+- Food and personal service safety: include `DineSafe`, `BodySafe`, `conditional pass`,
+  `infraction`, `closed`.
 
 ## Discovering and chaining datasets
 
