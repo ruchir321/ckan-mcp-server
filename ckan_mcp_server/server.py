@@ -646,7 +646,9 @@ async def ckan_search_dataset_docs(
     clamped_k = max(1, min(k, MAX_SEARCH_RESULTS))
     seeds = await _dataset_doc_seeds(dataset_id)
     crawl_result = await documents.gather_dataset_pages(seeds, max_pages=max_pages)
-    sections = documents.rank_sections(crawl_result.pages, query, k=clamped_k)
+    sections = await asyncio.to_thread(
+        documents.rank_sections, crawl_result.pages, query, k=clamped_k
+    )
     result: dict[str, Any] = {
         "dataset_id": dataset_id,
         "query": query,
@@ -702,6 +704,7 @@ def get_config() -> str:
         {
             "base_url": CKAN_URL,
             "api_key_configured": bool(os.getenv("CKAN_API_KEY")),
+            "retrieval_mode": documents.retrieval.get_retrieval_mode(),
         },
         indent=2,
     )
