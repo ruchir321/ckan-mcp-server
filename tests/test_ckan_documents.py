@@ -521,6 +521,145 @@ def test_canonicalize_strips_tracking_params_and_preserves_functional_ones():
     assert ds.canonicalize("https://example.test/doc?wt.mc_id=9") == "https://example.test/doc"
 
 
+def test_canonicalize_normalizes_ports_root_path_and_preserves_query_encoding():
+    # Default ports, empty port, IPv6 host, scheme case, and root empty path.
+    assert ds.canonicalize("HTTPS://Example.Test:443/Path/Doc") == "https://example.test/Path/Doc"
+    assert ds.canonicalize("HTTP://Example.Test:80/Path/Doc") == "http://example.test/Path/Doc"
+    assert ds.canonicalize("https://example.test:/Path/Doc") == "https://example.test/Path/Doc"
+    assert ds.canonicalize("https://[2001:DB8::1]:443/doc") == "https://[2001:db8::1]/doc"
+    assert ds.canonicalize("https://[2001:DB8::1]:8443/doc") == "https://[2001:db8::1]:8443/doc"
+    assert ds.canonicalize("https://example.test:80/doc") == "https://example.test:80/doc"
+    assert ds.canonicalize("http://example.test:443/doc") == "http://example.test:443/doc"
+    assert ds.canonicalize("https://example.test:0/doc") == "https://example.test:0/doc"
+    assert ds.canonicalize("https://example.test") == "https://example.test/"
+    assert ds.canonicalize("https://example.test?utm_source=1#top") == "https://example.test/"
+    # Non-root trailing slashes remain distinct.
+    assert ds.canonicalize("https://example.test/docs") == "https://example.test/docs"
+    assert ds.canonicalize("https://example.test/docs/") == "https://example.test/docs/"
+
+    # Preserve bare flags, percent-encoding, signed values, duplicates, and malformed escapes.
+    assert (
+        ds.canonicalize("https://example.test/doc?download&utm_source=1")
+        == "https://example.test/doc?download"
+    )
+    assert (
+        ds.canonicalize("https://example.test/doc?name=hello%20world&sig=a%2fb%2b1%3d&utm_medium=x")
+        == "https://example.test/doc?name=hello%20world&sig=a%2fb%2b1%3d"
+    )
+    assert (
+        ds.canonicalize("https://example.test/doc?a=%ZZ&b=1=2&&tag=1&tag=2&empty=&")
+        == "https://example.test/doc?a=%ZZ&b=1=2&tag=1&tag=2&empty="
+    )
+
+    # Strips percent-encoded and common ad/analytics tracking params, keeping functional lookalikes.
+    assert (
+        ds.canonicalize(
+            "https://example.test/doc?utm%5Fsource=1&msclkid=2&mc_cid=3&mc_eid=4"
+            "&dclid=5&gbraid=6&wbraid=7&_ga=8&_gl=9&wt=5&wt_kg=10&utm=17&ref=main&source=portal"
+        )
+        == "https://example.test/doc?wt=5&wt_kg=10&utm=17&ref=main&source=portal"
+    )
+
+    # Malformed URLs never crash canonicalize().
+    assert ds.canonicalize("https://[::bad/doc") == "https://[::bad/doc"
+    assert ds.canonicalize("https://Example.Test:badport/doc") == "https://example.test:badport/doc"
+
+
+async def test_crawl_handles_malformed_seed_default_port_and_root_slash_dedup():
+    with aioresponses() as m:
+        m.get(
+            "https://site.test/",
+            body='<h1>Root</h1><a href="/">self</a><a href="https://site.test:443/sub">sub</a>',
+            content_type="text/html",
+        )
+        m.get("https://site.test/sub", body="<p>Subpage body</p>", content_type="text/html")
+        result = await ds.crawl(
+            [
+                "https://site.test",
+                "https://site.test:443/?msclkid=abc",
+                "https://[::bad/doc",
+            ],
+            obey_robots=False,
+            delay=0,
+            max_depth=2,
+        )
+
+    assert [p.url for p in result.pages] == ["https://site.test/", "https://site.test/sub"]
+    assert [(s.url, s.stage) for s in result.skipped] == [("https://[::bad/doc", "ssrf")]
+    assert result.unvisited == 0
+
+
+async def test_crawl_skips_queued_seed_already_fetched_via_redirect_and_tracks_unvisited():
+    seed_a = "https://site.test/docs/old"
+    seed_b = "https://site.test/docs/new"
+    with aioresponses() as m:
+        m.get(seed_a, status=302, headers={"Location": seed_b})
+        # repeat=False: a second fetch of seed_b from the queue would fail the test.
+        m.get(seed_b, body="<h1>Moved</h1><p>Content</p>", content_type="text/html")
+        result = await ds.crawl([seed_a, seed_b], obey_robots=False, delay=0, max_pages=1)
+
+    assert [p.url for p in result.pages] == [seed_b]
+    assert result.skipped == []
+    assert result.unvisited == 0
+
+
+async def test_crawl_dedups_case_variant_preserves_empty_pages_and_accounts_max_pages():
+    a = "https://site.test/docs/a"
+    b = "https://site.test/docs/b"
+    c = "https://site.test/docs/c"
+    missing = "https://site.test/docs/missing"
+    empty1 = "https://site.test/docs/empty1"
+    empty2 = "https://site.test/docs/empty2"
+    with aioresponses() as m:
+        m.get(a, body="<h1>RULES</h1><p>Operators must register.</p>", content_type="text/html")
+        m.get(b, body="<h1>Rules</h1><p>operators   MUST\nregister.</p>", content_type="text/html")
+        m.get(missing, status=500)
+        m.get(c, body="<h1>Fees</h1><p>Annual fee is $50.</p>", content_type="text/html")
+        result = await ds.crawl([a, b, missing, c], obey_robots=False, delay=0, max_pages=2)
+
+    assert [p.url for p in result.pages] == [a, c]
+    assert [(s.url, s.stage) for s in result.skipped] == [(missing, "fetch")]
+    assert result.unvisited == 0
+    assert result.coverage_summary()["fetched"] == 2
+
+    # Separate whitespace-only pages are not collapsed against each other as duplicate prose.
+    with aioresponses() as m:
+        m.get(empty1, body="<nav>only nav</nav>", content_type="text/html")
+        m.get(empty2, body="<footer>only footer</footer>", content_type="text/html")
+        empty_res = await ds.crawl([empty1, empty2], obey_robots=False, delay=0)
+    assert [p.url for p in empty_res.pages] == [empty1, empty2]
+
+
+def test_rank_sections_preserves_distinct_heading_with_shared_body_and_dedups_case_variants():
+    pages = [
+        Page(
+            "https://site.test/bylaw",
+            "Bylaw",
+            (
+                "# Section 1. General Rules\nSee Schedule A.\n"
+                "# Section 2. Bicycle Lanes\nSee Schedule A.\n"
+                "# Section 3. Noise\nQuiet hours start at 11 pm.\n"
+                "# Section 4. Noise Mirror\nQUIET HOURS   START AT 11 PM.\n"
+            ),
+            "html",
+        )
+    ]
+    bike_hits = ds.rank_sections(pages, "bicycle lanes", k=3)
+    assert [h.heading for h in bike_hits] == ["Section 2. Bicycle Lanes"]
+
+    noise_hits = ds.rank_sections(pages, "quiet hours", k=3)
+    assert len(noise_hits) == 1
+
+
+async def test_gather_cache_key_dedups_default_port_root_slash_and_tracking_seeds(monkeypatch):
+    calls = []
+    pages = [Page("https://site.test/", "Home", "content", "html")]
+    monkeypatch.setattr(ds, "crawl", _counting_crawl(calls, pages))
+    await ds.gather_dataset_pages(["https://site.test:443", "https://site.test/?msclkid=1"])
+    await ds.gather_dataset_pages(["https://site.test/"])
+    assert calls == [10]
+
+
 async def test_crawl_dedups_tracking_param_urls_and_yields_five_unique_bm25_slots():
     base = "https://site.test/short-term-rentals/"
     tracked = f"{base}?WT.rd_id=short-term-rentals"
