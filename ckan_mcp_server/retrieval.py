@@ -15,6 +15,8 @@ import math
 import os
 import threading
 import time
+import weakref
+from collections import OrderedDict
 from collections.abc import Sequence
 from typing import Any, Protocol
 
@@ -49,6 +51,7 @@ LOAD_FAILURE_COOLDOWN = 60.0
 # Per-section embedding cache matching the 30-minute document crawl TTL.
 EMBED_CACHE_TTL = 1800
 MAX_EMBED_CACHE_ENTRIES = 4096
+MAX_MODEL_BACKENDS = 4
 
 
 class DenseBackend(Protocol):
@@ -106,7 +109,7 @@ class _SentenceTransformerDenseBackend:
                 return self._model
             if (
                 self._last_load_failed_at is not None
-                and time.time() - self._last_load_failed_at < LOAD_FAILURE_COOLDOWN
+                and 0.0 <= time.time() - self._last_load_failed_at < LOAD_FAILURE_COOLDOWN
             ):
                 raise RuntimeError(
                     f"Dense model {self.model_name!r} load skipped during cooldown after "
@@ -150,6 +153,14 @@ class _SentenceTransformerDenseBackend:
             vectors = model.encode(texts, **kwargs)
         if hasattr(vectors, "tolist"):
             vectors = vectors.tolist()
+        if (
+            len(texts) == 1
+            and isinstance(vectors, list)
+            and vectors
+            and isinstance(vectors[0], (int, float))
+            and not isinstance(vectors[0], bool)
+        ):
+            return [[float(v) for v in vectors]]
         return [list(map(float, row)) for row in vectors]
 
     def encode_queries(self, queries: list[str]) -> list[list[float]]:
@@ -178,7 +189,7 @@ class _CrossEncoderRerankBackend:
                 return self._model
             if (
                 self._last_load_failed_at is not None
-                and time.time() - self._last_load_failed_at < LOAD_FAILURE_COOLDOWN
+                and 0.0 <= time.time() - self._last_load_failed_at < LOAD_FAILURE_COOLDOWN
             ):
                 raise RuntimeError(
                     f"Rerank model {self.model_name!r} load skipped during cooldown after "
@@ -220,14 +231,29 @@ class _CrossEncoderRerankBackend:
         return [float(s) for s in scores]
 
 
+class _WeakLock:
+    """Weak-referenceable lock wrapper so idle per-model encode locks self-reclaim."""
+
+    __slots__ = ("_lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+
+    def __enter__(self) -> bool:
+        return self._lock.__enter__()
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self._lock.__exit__(exc_type, exc_val, exc_tb)
+
+
 _BACKEND_LOCK = threading.Lock()
-_DENSE_BACKENDS: dict[str, DenseBackend] = {}
-_RERANK_BACKENDS: dict[str, RerankBackend] = {}
-_ENCODE_LOCKS: dict[str, threading.Lock] = {}
+_DENSE_BACKENDS: OrderedDict[str, DenseBackend] = OrderedDict()
+_RERANK_BACKENDS: OrderedDict[str, RerankBackend] = OrderedDict()
+_ENCODE_LOCKS: weakref.WeakValueDictionary[str, _WeakLock] = weakref.WeakValueDictionary()
 
 _EMBED_CACHE_LOCK = threading.Lock()
-# (model_name, content_digest) -> (timestamp, normalized_vector)
-_EMBED_CACHE: dict[tuple[str, str], tuple[float, list[float]]] = {}
+# (model_name, content_digest) -> (inserted_at, immutable normalized vector)
+_EMBED_CACHE: OrderedDict[tuple[str, str], tuple[float, tuple[float, ...]]] = OrderedDict()
 
 
 def get_retrieval_mode(mode: str | None = None) -> str:
@@ -254,57 +280,63 @@ def get_rerank_model_name() -> str:
     return (os.getenv("CKAN_RERANK_MODEL") or DEFAULT_RERANK_MODEL).strip() or DEFAULT_RERANK_MODEL
 
 
+def _parse_cosine_threshold(value: Any, label: str) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        logger.warning("Invalid %s=%r; falling back to %s", label, value, MIN_DENSE_COSINE)
+        return MIN_DENSE_COSINE
+    if not math.isfinite(parsed) or not -1.0 <= parsed <= 1.0:
+        logger.warning("Out-of-range %s=%r; falling back to %s", label, value, MIN_DENSE_COSINE)
+        return MIN_DENSE_COSINE
+    return parsed
+
+
 def get_min_dense_cosine(min_cosine: float | None = None) -> float:
     """Resolve the minimum dense cosine threshold from an argument or CKAN_MIN_DENSE_COSINE."""
     if min_cosine is not None:
-        return min_cosine
+        return _parse_cosine_threshold(min_cosine, "min_dense_cosine")
     raw = os.getenv("CKAN_MIN_DENSE_COSINE", "").strip()
     if not raw:
         return MIN_DENSE_COSINE
-    try:
-        value = float(raw)
-    except ValueError:
-        logger.warning(
-            "Invalid CKAN_MIN_DENSE_COSINE=%r; falling back to %s",
-            raw,
-            MIN_DENSE_COSINE,
-        )
-        return MIN_DENSE_COSINE
-    if not math.isfinite(value) or not -1.0 <= value <= 1.0:
-        logger.warning(
-            "Out-of-range CKAN_MIN_DENSE_COSINE=%r; falling back to %s",
-            raw,
-            MIN_DENSE_COSINE,
-        )
-        return MIN_DENSE_COSINE
-    return value
+    return _parse_cosine_threshold(raw, "CKAN_MIN_DENSE_COSINE")
 
 
 def _get_dense_backend(model_name: str | None = None) -> DenseBackend:
-    name = model_name or get_dense_model_name()
+    name = (model_name or "").strip() or get_dense_model_name()
     with _BACKEND_LOCK:
         backend = _DENSE_BACKENDS.get(name)
-        if backend is None:
-            backend = _SentenceTransformerDenseBackend(name)
-            _DENSE_BACKENDS[name] = backend
+        if backend is not None:
+            _DENSE_BACKENDS.move_to_end(name)
+            return backend
+        backend = _SentenceTransformerDenseBackend(name)
+        _DENSE_BACKENDS[name] = backend
+        max_backends = max(1, MAX_MODEL_BACKENDS)
+        while len(_DENSE_BACKENDS) > max_backends:
+            _DENSE_BACKENDS.popitem(last=False)
         return backend
 
 
 def _get_rerank_backend(model_name: str | None = None) -> RerankBackend:
-    name = model_name or get_rerank_model_name()
+    name = (model_name or "").strip() or get_rerank_model_name()
     with _BACKEND_LOCK:
         backend = _RERANK_BACKENDS.get(name)
-        if backend is None:
-            backend = _CrossEncoderRerankBackend(name)
-            _RERANK_BACKENDS[name] = backend
+        if backend is not None:
+            _RERANK_BACKENDS.move_to_end(name)
+            return backend
+        backend = _CrossEncoderRerankBackend(name)
+        _RERANK_BACKENDS[name] = backend
+        max_backends = max(1, MAX_MODEL_BACKENDS)
+        while len(_RERANK_BACKENDS) > max_backends:
+            _RERANK_BACKENDS.popitem(last=False)
         return backend
 
 
-def _get_encode_lock(model_name: str) -> threading.Lock:
+def _get_encode_lock(model_name: str) -> _WeakLock:
     with _BACKEND_LOCK:
         lock = _ENCODE_LOCKS.get(model_name)
         if lock is None:
-            lock = threading.Lock()
+            lock = _WeakLock()
             _ENCODE_LOCKS[model_name] = lock
         return lock
 
@@ -326,6 +358,8 @@ def _content_digest(text: str) -> str:
 
 def _normalize_vector(vec: Sequence[float]) -> list[float]:
     values = [float(v) for v in vec]
+    if not values:
+        raise ValueError("Dense backend returned empty vector")
     if not all(math.isfinite(v) for v in values):
         raise ValueError("Dense backend returned non-finite vector component")
     norm = math.sqrt(sum(v * v for v in values))
@@ -340,9 +374,44 @@ def _dot(a: Sequence[float], b: Sequence[float]) -> float:
     return sum(x * y for x, y in zip(a, b, strict=True))
 
 
+def _safe_tie_score(value: float) -> float:
+    """Return finite float for deterministic ordering; non-finite values sort last."""
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return float("-inf")
+    return numeric if math.isfinite(numeric) else float("-inf")
+
+
+def _valid_cached_vector(
+    entry: Any,
+    now: float,
+    expected_dim: int | None = None,
+) -> tuple[float, ...] | None:
+    """Validate a cache entry's shape, TTL, finiteness, and optional dimension."""
+    if not isinstance(entry, tuple) or len(entry) != 2:
+        return None
+    ts, vec = entry
+    if not isinstance(ts, (int, float)) or isinstance(ts, bool) or not math.isfinite(ts):
+        return None
+    if not (0.0 <= now - ts < EMBED_CACHE_TTL):
+        return None
+    if not isinstance(vec, (tuple, list)) or not vec:
+        return None
+    if expected_dim is not None and len(vec) != expected_dim:
+        return None
+    if not all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in vec
+    ):
+        return None
+    return vec if isinstance(vec, tuple) else tuple(float(v) for v in vec)
+
+
 def _encode_documents_cached(
     texts: list[str],
     backend: DenseBackend,
+    *,
+    expected_dim: int | None = None,
 ) -> list[list[float]]:
     """Return normalized document vectors using the 30-minute in-process TTL cache.
 
@@ -354,16 +423,23 @@ def _encode_documents_cached(
         return []
 
     digests = [_content_digest(text) for text in texts]
-    resolved: dict[str, list[float]] = {}
+    resolved: dict[str, tuple[float, ...]] = {}
 
     now = time.time()
     with _EMBED_CACHE_LOCK:
         for digest in digests:
             if digest in resolved:
                 continue
-            entry = _EMBED_CACHE.get((backend.model_name, digest))
-            if entry is not None and now - entry[0] < EMBED_CACHE_TTL:
-                resolved[digest] = entry[1]
+            cache_key = (backend.model_name, digest)
+            entry = _EMBED_CACHE.get(cache_key)
+            if entry is None:
+                continue
+            vec = _valid_cached_vector(entry, now, expected_dim=expected_dim)
+            if vec is not None:
+                _EMBED_CACHE.move_to_end(cache_key)
+                resolved[digest] = vec
+            else:
+                del _EMBED_CACHE[cache_key]
 
     if len(resolved) < len(set(digests)):
         encode_lock = _get_encode_lock(backend.model_name)
@@ -376,10 +452,19 @@ def _encode_documents_cached(
                 for text, digest in zip(texts, digests, strict=True):
                     if digest in resolved or digest in seen_missing:
                         continue
-                    entry = _EMBED_CACHE.get((backend.model_name, digest))
-                    if entry is not None and now - entry[0] < EMBED_CACHE_TTL:
-                        resolved[digest] = entry[1]
+                    cache_key = (backend.model_name, digest)
+                    entry = _EMBED_CACHE.get(cache_key)
+                    vec = (
+                        _valid_cached_vector(entry, now, expected_dim=expected_dim)
+                        if entry is not None
+                        else None
+                    )
+                    if vec is not None:
+                        _EMBED_CACHE.move_to_end(cache_key)
+                        resolved[digest] = vec
                     else:
+                        if entry is not None:
+                            del _EMBED_CACHE[cache_key]
                         seen_missing.add(digest)
                         missing_digests.append(digest)
                         missing_texts.append(text)
@@ -391,24 +476,38 @@ def _encode_documents_cached(
                         f"Dense backend returned {len(encoded)} vectors for "
                         f"{len(missing_texts)} documents"
                     )
-                normalized = [_normalize_vector(vec) for vec in encoded]
+                normalized = [tuple(_normalize_vector(vec)) for vec in encoded]
+                if expected_dim is not None and any(len(v) != expected_dim for v in normalized):
+                    raise ValueError(
+                        f"Dense backend returned document vector dimension mismatch "
+                        f"(expected {expected_dim})"
+                    )
                 now = time.time()
+                max_entries = max(0, MAX_EMBED_CACHE_ENTRIES)
                 with _EMBED_CACHE_LOCK:
-                    for digest, vec in zip(missing_digests, normalized, strict=True):
-                        resolved[digest] = vec
-                        _EMBED_CACHE[(backend.model_name, digest)] = (now, vec)
-                    expired = [k for k, v in _EMBED_CACHE.items() if now - v[0] >= EMBED_CACHE_TTL]
+                    expired = [
+                        k for k, v in _EMBED_CACHE.items() if _valid_cached_vector(v, now) is None
+                    ]
                     for k in expired:
                         del _EMBED_CACHE[k]
-                    while len(_EMBED_CACHE) > MAX_EMBED_CACHE_ENTRIES:
-                        oldest = min(_EMBED_CACHE, key=lambda k: _EMBED_CACHE[k][0])
-                        del _EMBED_CACHE[oldest]
+                    for digest, vec in zip(missing_digests, normalized, strict=True):
+                        resolved[digest] = vec
+                        if max_entries > 0:
+                            cache_key = (backend.model_name, digest)
+                            _EMBED_CACHE[cache_key] = (now, vec)
+                            _EMBED_CACHE.move_to_end(cache_key)
+                    while len(_EMBED_CACHE) > max_entries:
+                        _EMBED_CACHE.popitem(last=False)
 
-    return [resolved[digest] for digest in digests]
+    return [[float(v) for v in resolved[digest]] for digest in digests]
 
 
 def _lexical_rank(lexical_scores: Sequence[float], limit: int) -> list[int]:
-    positive = [idx for idx, score in enumerate(lexical_scores) if score > 0]
+    if limit <= 0:
+        return []
+    positive = [
+        idx for idx, score in enumerate(lexical_scores) if math.isfinite(score) and score > 0
+    ]
     positive.sort(key=lambda idx: (-lexical_scores[idx], idx))
     return positive[:limit]
 
@@ -424,9 +523,12 @@ def _dense_rank(
     if len(q_vecs) != 1:
         raise ValueError(f"Dense backend returned {len(q_vecs)} query vectors for 1 query")
     q_vec = _normalize_vector(q_vecs[0])
-    doc_vecs = _encode_documents_cached(texts, backend)
+    doc_vecs = _encode_documents_cached(texts, backend, expected_dim=len(q_vec))
     sims = [_dot(q_vec, d_vec) for d_vec in doc_vecs]
-    ranked = [idx for idx, sim in enumerate(sims) if sim >= min_cosine]
+    if limit <= 0:
+        return [], sims
+    resolved_min = get_min_dense_cosine(min_cosine)
+    ranked = [idx for idx, sim in enumerate(sims) if math.isfinite(sim) and sim >= resolved_min]
     ranked.sort(key=lambda idx: (-sims[idx], idx))
     return ranked[:limit], sims
 
@@ -441,15 +543,38 @@ def rrf_fuse(
     rrf_k: int = RRF_K,
 ) -> list[int]:
     """Fuse two ranked index lists using Reciprocal Rank Fusion (1 / (rrf_k + rank))."""
+    if rrf_k < 0:
+        raise ValueError("rrf_k must be non-negative")
+    if limit <= 0:
+        return []
+
     scores: dict[int, float] = {}
-    for rank, idx in enumerate(lexical_indices, start=1):
-        scores[idx] = scores.get(idx, 0.0) + 1.0 / (rrf_k + rank)
-    for rank, idx in enumerate(dense_indices, start=1):
-        scores[idx] = scores.get(idx, 0.0) + 1.0 / (rrf_k + rank)
+    seen_lex: set[int] = set()
+    lex_rank = 0
+    for idx in lexical_indices:
+        if idx in seen_lex:
+            continue
+        seen_lex.add(idx)
+        lex_rank += 1
+        scores[idx] = scores.get(idx, 0.0) + 1.0 / (rrf_k + lex_rank)
+
+    seen_dense: set[int] = set()
+    dense_rank = 0
+    for idx in dense_indices:
+        if idx in seen_dense:
+            continue
+        seen_dense.add(idx)
+        dense_rank += 1
+        scores[idx] = scores.get(idx, 0.0) + 1.0 / (rrf_k + dense_rank)
 
     ordered = sorted(
         scores,
-        key=lambda idx: (-scores[idx], -lexical_scores[idx], -dense_scores[idx], idx),
+        key=lambda idx: (
+            -scores[idx],
+            -_safe_tie_score(lexical_scores[idx]),
+            -_safe_tie_score(dense_scores[idx]),
+            idx,
+        ),
     )
     return ordered[:limit]
 
@@ -471,6 +596,10 @@ def select_indices(
     Falls back cleanly to lexical BM25 when hybrid dependencies are unavailable
     or when model loading/inference fails.
     """
+    if len(lexical_scores) != len(texts):
+        raise ValueError(
+            f"lexical_scores length ({len(lexical_scores)}) must match texts length ({len(texts)})"
+        )
     if k <= 0 or not texts:
         return []
 

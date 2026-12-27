@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import subprocess
 import sys
@@ -575,3 +576,370 @@ def test_importing_server_does_not_eagerly_import_ml_packages():
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr or proc.stdout
     assert proc.stdout == ""
+
+
+def test_rrf_fuse_determinism_with_non_finite_scores_empty_lists_duplicates_and_bounds():
+    # Equal RRF scores with NaN lexical score must produce identical ordering
+    # regardless of which list carries index 0 vs index 1.
+    order_a = retrieval.rrf_fuse(
+        [0], [1], lexical_scores=[float("nan"), 1.0], dense_scores=[0.5, 0.5], limit=2
+    )
+    order_b = retrieval.rrf_fuse(
+        [1], [0], lexical_scores=[float("nan"), 1.0], dense_scores=[0.5, 0.5], limit=2
+    )
+    assert order_a == [1, 0]
+    assert order_b == [1, 0]
+
+    # Tied RRF buckets with NaN lexical scores stay deterministic across input order,
+    # and double-NaN lexical ties fall through cleanly to dense cosine score.
+    r1 = retrieval.rrf_fuse(
+        [0, 1],
+        [2, 3],
+        lexical_scores=[1.0, float("nan"), 2.0, 0.5],
+        dense_scores=[0.5, 0.9, 0.5, 0.1],
+        limit=4,
+    )
+    r2 = retrieval.rrf_fuse(
+        [2, 3],
+        [0, 1],
+        lexical_scores=[1.0, float("nan"), 2.0, 0.5],
+        dense_scores=[0.5, 0.9, 0.5, 0.1],
+        limit=4,
+    )
+    assert r1 == [2, 0, 3, 1]
+    assert r2 == [2, 0, 3, 1]
+
+    both_nan_a = retrieval.rrf_fuse(
+        [0],
+        [1],
+        lexical_scores=[float("nan"), float("nan")],
+        dense_scores=[0.4, 0.8],
+        limit=2,
+    )
+    both_nan_b = retrieval.rrf_fuse(
+        [1],
+        [0],
+        lexical_scores=[float("nan"), float("nan")],
+        dense_scores=[0.4, 0.8],
+        limit=2,
+    )
+    assert both_nan_a == [1, 0]
+    assert both_nan_b == [1, 0]
+
+    # +inf / -inf in lexical or dense scores must sort behind valid finite scores.
+    assert retrieval.rrf_fuse(
+        [0], [1], lexical_scores=[float("inf"), 1.0], dense_scores=[0.9, 0.1], limit=2
+    ) == [1, 0]
+    assert retrieval.rrf_fuse(
+        [0],
+        [1],
+        lexical_scores=[0.0, 0.0],
+        dense_scores=[float("nan"), 0.7],
+        limit=2,
+    ) == [1, 0]
+    assert retrieval.rrf_fuse(
+        [0],
+        [1],
+        lexical_scores=[0.0, 0.0],
+        dense_scores=[float("inf"), 0.7],
+        limit=2,
+    ) == [1, 0]
+
+    # Empty dense, empty lexical, or both empty.
+    assert retrieval.rrf_fuse(
+        [2, 0], [], lexical_scores=[1.0, 0.0, 5.0], dense_scores=[0, 0, 0], limit=5
+    ) == [2, 0]
+    assert retrieval.rrf_fuse(
+        [], [1, 0], lexical_scores=[0, 0], dense_scores=[0.7, 0.9], limit=5
+    ) == [1, 0]
+    assert retrieval.rrf_fuse([], [], lexical_scores=[], dense_scores=[], limit=5) == []
+
+    # Duplicate indices within one ranked list must not inflate RRF score.
+    assert retrieval.rrf_fuse(
+        [1, 0, 0],
+        [],
+        lexical_scores=[1.0, 10.0],
+        dense_scores=[0.0, 0.0],
+        limit=2,
+    ) == [1, 0]
+
+    # Non-positive limit returns empty; negative rrf_k raises ValueError.
+    assert (
+        retrieval.rrf_fuse([0, 1], [0], lexical_scores=[2.0, 1.0], dense_scores=[0.8, 0.7], limit=0)
+        == []
+    )
+    assert (
+        retrieval.rrf_fuse(
+            [0, 1], [0], lexical_scores=[2.0, 1.0], dense_scores=[0.8, 0.7], limit=-1
+        )
+        == []
+    )
+    with pytest.raises(ValueError, match="rrf_k"):
+        retrieval.rrf_fuse([0], [], lexical_scores=[1.0], dense_scores=[0.0], limit=1, rrf_k=-1)
+
+    # _lexical_rank excludes non-finite scores and respects limit <= 0.
+    assert retrieval._lexical_rank([10.0, float("inf"), float("nan"), 5.0], limit=4) == [0, 3]
+    assert retrieval._lexical_rank([10.0, 5.0], limit=-1) == []
+
+    # select_indices validates lexical_scores length and breaks equal reranker ties by RRF order.
+    with pytest.raises(ValueError, match="length"):
+        retrieval.select_indices(["a", "b"], [1.0], "q", k=2, mode="lexical")
+
+    dense = _MappedDenseBackend(
+        query_vec=[1.0, 0.0],
+        doc_vectors={"A": [0.95, 0.05], "B": [0.85, 0.15]},
+    )
+    tied_reranker = _FakeReranker(lambda _q, _t: 5.0)
+    assert retrieval.select_indices(
+        ["B text", "A text"],
+        [0.0, 2.0],
+        "q",
+        k=2,
+        mode="hybrid-rerank",
+        dense_backend=dense,
+        rerank_backend=tied_reranker,
+    ) == [1, 0]
+
+
+def test_model_load_fallback_for_offline_timeout_network_bad_revision_and_oom(monkeypatch, caplog):
+    # HF_HUB_OFFLINE=1 must skip online fallback after local_files_only=True OSError.
+    calls = {"st": 0, "ce": 0}
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+
+    class _OfflineST:
+        def __init__(self, repo_id: str, **kwargs):
+            calls["st"] += 1
+            assert kwargs.get("local_files_only") is True
+            raise OSError("not in local cache")
+
+    class _OfflineCE:
+        def __init__(self, repo_id: str, **kwargs):
+            calls["ce"] += 1
+            assert kwargs.get("local_files_only") is True
+            raise OSError("not in local cache")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        types.SimpleNamespace(SentenceTransformer=_OfflineST, CrossEncoder=_OfflineCE),
+    )
+    with pytest.raises(OSError):
+        retrieval._SentenceTransformerDenseBackend("BAAI/bge-small-en-v1.5").encode_queries(["q"])
+    with pytest.raises(OSError):
+        retrieval._CrossEncoderRerankBackend("cross-encoder/test").score("q", ["doc"])
+    assert calls == {"st": 1, "ce": 1}
+
+    # Timeout, ConnectionError, bad revision ValueError, and OOM fall back cleanly.
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    pages = [
+        Page(
+            "https://site.test/str",
+            "STR",
+            "# Revocation\nCity may revoke registrations.\n# Other\nGeneral info.",
+            "html",
+        )
+    ]
+    for exc in (
+        TimeoutError("hub request timed out"),
+        ConnectionError("connection reset"),
+        ValueError("invalid revision spec"),
+        MemoryError("out of memory"),
+    ):
+        retrieval.clear_caches()
+
+        class _BoomST:
+            _error = exc
+
+            def __init__(self, repo_id: str, **kwargs):
+                raise self._error
+
+        monkeypatch.setitem(
+            sys.modules,
+            "sentence_transformers",
+            types.SimpleNamespace(SentenceTransformer=_BoomST, CrossEncoder=_BoomST),
+        )
+        with caplog.at_level("WARNING"):
+            hits = ds.rank_sections(pages, "revoke registration", k=2, mode="hybrid")
+        assert [h.heading for h in hits] == ["Revocation"]
+
+    # Backwards clock jump must not freeze a backend in cooldown.
+    now = [2000.0]
+    monkeypatch.setattr(retrieval.time, "time", lambda: now[0])
+    attempts = {"n": 0}
+
+    class _FlakyST:
+        def __init__(self, repo_id: str, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise OSError("transient")
+
+        def encode(self, texts, **kwargs):
+            # Also verify 1D single-vector return handling.
+            return [1.0, 0.0] if len(texts) == 1 else [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sentence_transformers",
+        types.SimpleNamespace(SentenceTransformer=_FlakyST),
+    )
+    backend = retrieval._SentenceTransformerDenseBackend("test/flaky")
+    with pytest.raises(OSError):
+        backend.encode_queries(["q"])
+    now[0] = 1500.0  # wall clock jumped backwards
+    assert backend.encode_queries(["q"]) == [[1.0, 0.0]]
+
+    # Non-finite or empty document vectors fall back cleanly without polluting _EMBED_CACHE.
+    retrieval.clear_caches()
+    for bad_vec in ([], [float("nan"), 1.0], [float("inf"), 0.0], [1e200, 1e200]):
+
+        class _BadDocDense:
+            model_name = "fake/bad-doc"
+            _vec = bad_vec
+
+            def encode_queries(self, queries: list[str]) -> list[list[float]]:
+                return [[1.0, 0.0] for _ in queries]
+
+            def encode_documents(self, texts: list[str]) -> list[list[float]]:
+                return [list(self._vec) for _ in texts]
+
+        hits = ds.rank_sections(
+            pages, "revoke registration", k=2, mode="hybrid", dense_backend=_BadDocDense()
+        )
+        assert [h.heading for h in hits] == ["Revocation"]
+        assert len(retrieval._EMBED_CACHE) == 0
+
+
+def test_embedding_cache_mutation_isolation_corrupt_self_healing_and_concurrency():
+    dense = _FakeDenseBackend(["tax", "fee"], model_name="fake/iso")
+    vecs = retrieval._encode_documents_cached(["tax rules"], dense)
+    assert len(dense.doc_calls) == 1
+
+    # External mutation of returned list must not corrupt cached vector.
+    vecs[0][0] = float("nan")
+    vecs[0].append(999.0)
+    vecs_again = retrieval._encode_documents_cached(["tax rules"], dense)
+    assert len(dense.doc_calls) == 1
+    assert vecs_again[0] == [1.0, 0.0]
+
+    # Inject corrupt entries (non-finite, wrong shape, wrong dim, future timestamp);
+    # cache must evict and self-heal on next read.
+    key = (dense.model_name, retrieval._content_digest("tax rules"))
+    for corrupt in (
+        "not-a-tuple",
+        (time.time(), (float("nan"), 0.0)),
+        (time.time(), ()),
+        (time.time() + 3600.0, (1.0, 0.0)),
+    ):
+        retrieval._EMBED_CACHE[key] = corrupt  # type: ignore[assignment]
+        healed = retrieval._encode_documents_cached(["tax rules"], dense)
+        assert healed == [[1.0, 0.0]]
+
+    # Wrong dimension cached entry self-heals when _dense_rank supplies expected_dim.
+    retrieval._EMBED_CACHE[key] = (time.time(), (1.0, 0.0, 0.0))
+    ranked, sims = retrieval._dense_rank("tax", ["tax rules"], dense, limit=2, min_cosine=0.5)
+    assert ranked == [0]
+    assert sims[0] == pytest.approx(1.0)
+
+    # Concurrent mixed warm reads and cold writes stay thread-safe and error-free.
+    retrieval.clear_caches()
+    shared = _FakeDenseBackend(["alpha", "beta", "gamma"], model_name="fake/concurrent")
+    barrier = threading.Barrier(6)
+    errors: list[Exception] = []
+
+    def _runner(worker_id: int) -> None:
+        try:
+            barrier.wait()
+            for step in range(8):
+                docs = [f"alpha {step}", f"beta {worker_id % 2}", f"gamma {step}"]
+                out = retrieval._encode_documents_cached(docs, shared)
+                assert len(out) == 3
+                assert all(len(v) == 3 for v in out)
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_runner, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+
+
+def test_memory_bounds_for_embed_cache_model_backends_and_encode_locks(monkeypatch):
+    # LRU eviction keeps frequently accessed entry and evicts least-recently-used.
+    monkeypatch.setattr(retrieval, "MAX_EMBED_CACHE_ENTRIES", 2)
+    dense = _FakeDenseBackend(["a", "b", "c"], model_name="fake/lru")
+    retrieval._encode_documents_cached(["a", "b"], dense)
+    assert len(dense.doc_calls) == 1
+    # Touch "a" so "b" becomes LRU.
+    retrieval._encode_documents_cached(["a"], dense)
+    assert len(dense.doc_calls) == 1
+    # Insert "c" -> "b" is evicted, "a" remains cached.
+    retrieval._encode_documents_cached(["c"], dense)
+    assert len(retrieval._EMBED_CACHE) == 2
+    retrieval._encode_documents_cached(["a"], dense)
+    assert len(dense.doc_calls) == 2  # "a" was still a cache hit
+
+    # Single batch larger than MAX_EMBED_CACHE_ENTRIES returns all vectors while bounding cache.
+    out = retrieval._encode_documents_cached(["a1", "b2", "c3", "d4", "e5"], dense)
+    assert len(out) == 5
+    assert len(retrieval._EMBED_CACHE) <= 2
+
+    # Zero and negative MAX_EMBED_CACHE_ENTRIES do not crash and keep cache empty.
+    for cap in (0, -1):
+        monkeypatch.setattr(retrieval, "MAX_EMBED_CACHE_ENTRIES", cap)
+        out_zero = retrieval._encode_documents_cached(["a", "b"], dense)
+        assert len(out_zero) == 2
+        assert len(retrieval._EMBED_CACHE) == 0
+
+    # _DENSE_BACKENDS and _RERANK_BACKENDS stay bounded at MAX_MODEL_BACKENDS (LRU).
+    monkeypatch.setattr(retrieval, "MAX_MODEL_BACKENDS", 2)
+    d1 = retrieval._get_dense_backend("org/d1")
+    retrieval._get_dense_backend("org/d2")
+    assert retrieval._get_dense_backend("org/d1") is d1  # refresh d1 to MRU
+    retrieval._get_dense_backend("org/d3")
+    assert set(retrieval._DENSE_BACKENDS) == {"org/d1", "org/d3"}
+
+    r1 = retrieval._get_rerank_backend("org/r1")
+    retrieval._get_rerank_backend("org/r2")
+    assert retrieval._get_rerank_backend("org/r1") is r1
+    retrieval._get_rerank_backend("org/r3")
+    assert set(retrieval._RERANK_BACKENDS) == {"org/r1", "org/r3"}
+
+    # _ENCODE_LOCKS self-reclaims once encode calls complete.
+    for i in range(10):
+        retrieval._encode_documents_cached(
+            ["doc"], _FakeDenseBackend(["doc"], model_name=f"ephemeral/{i}")
+        )
+    gc.collect()
+    assert len(retrieval._ENCODE_LOCKS) == 0
+
+
+def test_env_var_and_argument_validation_edges(monkeypatch, caplog):
+    for bad in ("nan", "inf", "-inf", "-1.5", "1.5", "  "):
+        monkeypatch.setenv("CKAN_MIN_DENSE_COSINE", bad)
+        assert retrieval.get_min_dense_cosine() == retrieval.MIN_DENSE_COSINE
+
+    for boundary in ("-1.0", "0.0", "1.0"):
+        monkeypatch.setenv("CKAN_MIN_DENSE_COSINE", boundary)
+        assert retrieval.get_min_dense_cosine() == pytest.approx(float(boundary))
+
+    # Explicit min_cosine argument also validates finiteness and [-1.0, 1.0] range.
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert retrieval.get_min_dense_cosine(float("nan")) == retrieval.MIN_DENSE_COSINE
+        assert retrieval.get_min_dense_cosine(float("inf")) == retrieval.MIN_DENSE_COSINE
+        assert retrieval.get_min_dense_cosine(2.5) == retrieval.MIN_DENSE_COSINE
+        assert retrieval.get_min_dense_cosine(-1.5) == retrieval.MIN_DENSE_COSINE
+    assert "Out-of-range min_dense_cosine" in caplog.text
+
+    # Model env vars and backend lookups strip whitespace and reject blank overrides.
+    monkeypatch.setenv("CKAN_DENSE_MODEL", "   ")
+    monkeypatch.setenv("CKAN_RERANK_MODEL", "   ")
+    assert retrieval.get_dense_model_name() == retrieval.DEFAULT_DENSE_MODEL
+    assert retrieval.get_rerank_model_name() == retrieval.DEFAULT_RERANK_MODEL
+    assert retrieval._get_dense_backend("   ").model_name == retrieval.DEFAULT_DENSE_MODEL
+    assert retrieval._get_rerank_backend("   ").model_name == retrieval.DEFAULT_RERANK_MODEL
+    assert retrieval._get_dense_backend(
+        f"  {retrieval.DEFAULT_DENSE_MODEL}  "
+    ) is retrieval._get_dense_backend(retrieval.DEFAULT_DENSE_MODEL)
