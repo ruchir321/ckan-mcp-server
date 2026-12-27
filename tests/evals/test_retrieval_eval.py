@@ -287,3 +287,21 @@ def test_audit_live_paraphrase_misses_all_recover_in_top_5():
         assert _is_hit(task, results), (
             f"Audit paraphrase {task.task_id} missed; got {[s.heading for s in results]}"
         )
+
+
+def test_eval_fixtures_integrity_and_determinism():
+    task_ids = [t.task_id for t in EVAL_TASKS]
+    assert len(task_ids) == len(set(task_ids))
+    for task in EVAL_TASKS:
+        assert task.corpus in CORPORA
+        assert task.kind in {"exact", "paraphrase"}
+        pages = CORPORA[task.corpus]
+        all_sections = [s for p in pages for s in ds.split_sections(p)]
+        assert _is_hit(task, all_sections), (
+            f"Expected passage missing from corpus for {task.task_id}"
+        )
+        run_a = ds.rank_sections(pages, task.query, k=5)
+        run_b = ds.rank_sections(pages, task.query, k=5)
+        assert [(s.url, s.heading, s.text) for s in run_a] == [
+            (s.url, s.heading, s.text) for s in run_b
+        ]

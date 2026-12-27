@@ -21,7 +21,9 @@ import re
 import socket
 import ssl
 import time
+import unicodedata
 from collections import Counter, deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import unquote, unquote_plus, urljoin, urlparse, urlunparse
@@ -996,6 +998,7 @@ async def gather_dataset_pages(
 # --- Tier 1 retrieval ---
 
 _TOKEN_RE = re.compile(r"\w+(?:-\w+)*")
+_UNICODE_HYPHENS = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-"})
 # Cap on a section's length before it is chunked on paragraph boundaries. Keeping
 # sections small grows the retrieval corpus, which (a) restores meaningful BM25 IDF
 # on tiny per-dataset docs and (b) yields tighter, more quotable citations.
@@ -1069,6 +1072,8 @@ _SPELLING_EQUIV = {
     "centres": "centers",
     "metre": "meter",
     "metres": "meters",
+    "kilometre": "kilometer",
+    "kilometres": "kilometers",
     "programme": "program",
     "programmes": "programs",
     "cancelled": "canceled",
@@ -1077,6 +1082,7 @@ _SPELLING_EQUIV = {
     "storeys": "stories",
     "by-law": "bylaw",
     "by-laws": "bylaws",
+    "non-compliance": "noncompliance",
 }
 
 # Portal-agnostic English synonym groups for open-data, regulatory, and census queries.
@@ -1114,9 +1120,16 @@ _SYNONYM_WEIGHT = 0.35
 _DOUBLE_CONSONANTS = frozenset("bdgklmnprt")
 
 
+def _normalize_text(text: str) -> str:
+    """Apply NFKC normalization (folding NFD accents and PDF ligatures), normalize
+    Unicode hyphens to ASCII `-`, and lowercase."""
+    return unicodedata.normalize("NFKC", text).translate(_UNICODE_HYPHENS).lower()
+
+
 def _stem_token(word: str) -> str:
     """Lightweight, deterministic English morphological normalizer (zero dependencies)."""
-    w = _SPELLING_EQUIV.get(word, word)
+    w = _normalize_text(word)
+    w = _SPELLING_EQUIV.get(w, w)
     if len(w) <= 3 or w.isdigit():
         return w
 
@@ -1133,16 +1146,18 @@ def _stem_token(word: str) -> str:
         w = w[:-1]
 
     # Targeted derivational/inflectional endings that shift stem consonants
-    # (revoke/revocation, register/registered/registration, apply/application).
+    # (revoke/revocation, register/registered/registration, apply/application,
+    # notify/notification). Restrict -ication -> -y to -fication/-pplication so
+    # -icate verbs (communicate/communication, indicate/indication) align via -ation.
     if len(w) > 8 and w.endswith("vocation"):
         return w[:-8] + "vok"
-    if len(w) > 7 and w.endswith("istration"):
+    if len(w) >= 11 and w.endswith("istration"):
         return w[:-9] + "ist"
     if len(w) > 7 and w.endswith("istered"):
         return w[:-7] + "ist"
     if len(w) > 8 and w.endswith("istering"):
         return w[:-8] + "ist"
-    if len(w) > 6 and w.endswith("ication"):
+    if len(w) >= 10 and w.endswith(("fication", "pplication")):
         return w[:-7] + "y"
 
     # Common derivational and inflectional suffixes (longest first).
@@ -1162,7 +1177,6 @@ def _stem_token(word: str) -> str:
         "ality",
         "ement",
         "ating",
-        "ators",
         "ated",
         "ator",
         "ance",
@@ -1206,14 +1220,14 @@ def _stem_token(word: str) -> str:
 def _tokenize(text: str) -> list[str]:
     """Tokenize and morphologically normalize text for BM25 indexing and querying."""
     tokens: list[str] = []
-    for raw in _TOKEN_RE.findall(text.lower()):
+    for raw in _TOKEN_RE.findall(_normalize_text(text)):
         if raw in _SPELLING_EQUIV:
             tokens.append(_stem_token(_SPELLING_EQUIV[raw]))
             continue
         if "-" in raw:
             parts = raw.split("-")
-            # Keep compound identifier (e.g. "12-4") and its parts.
-            if any(p.isdigit() for p in parts):
+            # Keep compound code/identifier (e.g. "12-4", "950-16a", "m5v-2t6") and its parts.
+            if any(ch.isdigit() for ch in raw):
                 tokens.append(raw)
             else:
                 joined = "".join(parts)
@@ -1227,7 +1241,7 @@ def _tokenize(text: str) -> list[str]:
     return tokens
 
 
-def _build_synonym_index() -> dict[str, set[str]]:
+def _build_synonym_index() -> dict[str, tuple[str, ...]]:
     index: dict[str, set[str]] = {}
     for group in _GENERIC_SYNONYM_GROUPS:
         group_tokens: set[str] = set()
@@ -1238,35 +1252,49 @@ def _build_synonym_index() -> dict[str, set[str]]:
             if len(stems) == 1:
                 single_stems.add(stems[0])
         for stem in single_stems:
-            index.setdefault(stem, set()).update(group_tokens - {stem})
-    return index
+            index.setdefault(stem, set()).update(group_tokens - {stem} - _STOPWORDS)
+    return {stem: tuple(sorted(syns)) for stem, syns in index.items() if syns}
 
 
 _SYNONYM_INDEX = _build_synonym_index()
 
 
-def _expand_query_weights(query: str) -> dict[str, float]:
-    """Return weighted normalized query terms (1.0 for direct terms, lower for synonyms)."""
-    raw_tokens = _TOKEN_RE.findall(query.lower())
-    direct_tokens = _tokenize(query)
-    if not direct_tokens:
-        return {}
+def _expand_query(query: str) -> tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]:
+    """Return deduplicated direct query stems and per-term synonym groups.
 
-    weights: dict[str, float] = {}
-    for tok in direct_tokens:
-        weights[tok] = 1.0
+    Filters English stopwords when content terms are present (preventing unrelated
+    natural-language queries from matching boilerplate) and groups synonyms per
+    source query term so synonym matches are capped rather than summing past 1.0x.
+    """
+    raw_tokens = _TOKEN_RE.findall(_normalize_text(query))
+    if not raw_tokens:
+        return (), ()
 
-    # Expand non-stopword query terms using generic portal-agnostic synonyms.
+    direct_all: list[str] = []
+    direct_content: list[str] = []
     for raw in raw_tokens:
+        stems = _tokenize(raw)
+        direct_all.extend(stems)
         if raw in _STOPWORDS:
             continue
-        for stem in _tokenize(raw):
-            if stem in _STOPWORDS:
-                continue
-            for syn in _SYNONYM_INDEX.get(stem, ()):
-                if syn not in weights:
-                    weights[syn] = _SYNONYM_WEIGHT
-    return weights
+        for stem in stems:
+            if stem not in _STOPWORDS:
+                direct_content.append(stem)
+
+    if not direct_all:
+        return (), ()
+    if not direct_content:
+        return tuple(dict.fromkeys(direct_all)), ()
+
+    direct_terms = tuple(dict.fromkeys(direct_content))
+    seen_syns = set(direct_terms)
+    syn_groups: list[tuple[str, ...]] = []
+    for stem in direct_terms:
+        syns = tuple(syn for syn in _SYNONYM_INDEX.get(stem, ()) if syn not in seen_syns)
+        if syns:
+            seen_syns.update(syns)
+            syn_groups.append(syns)
+    return direct_terms, tuple(syn_groups)
 
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -1399,44 +1427,78 @@ def split_sections(page: Page) -> list[Section]:
 
 def _bm25_scores(
     corpus: list[list[str]],
-    query: list[str] | dict[str, float],
+    query: Sequence[str] | dict[str, float],
+    *,
+    synonym_groups: Sequence[Sequence[str]] = (),
     k1: float = 1.5,
     b: float = 0.75,
     epsilon: float = 0.25,
 ) -> list[float]:
-    """BM25 Okapi scores, matching rank_bm25.BM25Okapi 0.2.2 with optional term weights."""
+    """BM25 Okapi scores with non-negative IDF floor and capped per-term synonym credit."""
     n_docs = len(corpus)
+    if n_docs == 0:
+        return []
     avgdl = sum(len(d) for d in corpus) / n_docs
     freqs = [Counter(d) for d in corpus]
     df = Counter(t for f in freqs for t in f)
+    if avgdl <= 0 or not df:
+        return [0.0] * n_docs
     idf = {t: math.log(n_docs - n + 0.5) - math.log(n + 0.5) for t, n in df.items()}
-    floor = epsilon * (sum(idf.values()) / len(idf))
+    floor = max(0.0, epsilon * (sum(idf.values()) / len(idf)))
     idf = {t: (floor if v < 0 else v) for t, v in idf.items()}
     weighted_terms = list(query.items()) if isinstance(query, dict) else [(t, 1.0) for t in query]
     scores = []
     for d, f in zip(corpus, freqs, strict=True):
         norm = k1 * (1 - b + b * len(d) / avgdl)
-        scores.append(
-            sum(
-                w * idf.get(t, 0.0) * f[t] * (k1 + 1) / (f[t] + norm)
-                for t, w in weighted_terms
-                if f[t]
-            )
+        doc_score = sum(
+            w * idf.get(t, 0.0) * f[t] * (k1 + 1) / (f[t] + norm) for t, w in weighted_terms if f[t]
         )
+        for group in synonym_groups:
+            doc_score += max(
+                (
+                    _SYNONYM_WEIGHT * idf.get(t, 0.0) * f[t] * (k1 + 1) / (f[t] + norm)
+                    for t in group
+                    if f[t]
+                ),
+                default=0.0,
+            )
+        scores.append(doc_score)
+    return scores
+
+
+def _overlap_scores(
+    corpus: list[list[str]],
+    direct_terms: Sequence[str],
+    synonym_groups: Sequence[Sequence[str]] = (),
+) -> list[float]:
+    """Fallback saturated overlap score for tiny corpora where BM25 IDF collapses."""
+    scores: list[float] = []
+    for doc in corpus:
+        counts = Counter(doc)
+        doc_score = sum(counts[t] / (counts[t] + 1.0) for t in direct_terms if counts[t])
+        for group in synonym_groups:
+            doc_score += max(
+                (_SYNONYM_WEIGHT * counts[t] / (counts[t] + 1.0) for t in group if counts[t]),
+                default=0.0,
+            )
+        scores.append(doc_score)
     return scores
 
 
 def rank_sections(pages: list[Page], query: str, k: int = 5) -> list[Section]:
     """Return the top-k sections most relevant to `query` via BM25 (score > 0)."""
-    q_weights = _expand_query_weights(query)
-    if k <= 0 or not q_weights:
+    q_direct, q_syn_groups = _expand_query(query)
+    if k <= 0 or not q_direct:
         return []
-    q_set = set(q_weights)
-    by_body: dict[str, tuple[int, Section]] = {}
+    q_direct_set = set(q_direct)
+    by_body: dict[str, tuple[float, Section]] = {}
     for pg in pages:
         for sec in split_sections(pg):
             digest = _text_hash(sec.text)
-            heading_hits = len(set(_tokenize(sec.heading)) & q_set)
+            heading_tokens = set(_tokenize(sec.heading))
+            heading_hits = float(len(heading_tokens & q_direct_set)) + sum(
+                _SYNONYM_WEIGHT for group in q_syn_groups if any(t in heading_tokens for t in group)
+            )
             prev = by_body.get(digest)
             if prev is None or heading_hits > prev[0]:
                 by_body[digest] = (heading_hits, sec)
@@ -1450,13 +1512,13 @@ def rank_sections(pages: list[Page], query: str, k: int = 5) -> list[Section]:
     if not tokenized:
         return []
     sections, corpus = zip(*tokenized, strict=True)
-    scores = _bm25_scores(list(corpus), q_weights)
+    scores = _bm25_scores(list(corpus), q_direct, synonym_groups=q_syn_groups)
 
     # BM25's IDF goes to zero on tiny corpora (a term present in most/all docs),
     # which would wrongly drop everything for a single short page. Fall back to a
     # weighted query-term overlap count so small per-dataset corpora still retrieve.
     if not scores or max(scores) <= 0:
-        scores = [sum(q_weights.get(tok, 0.0) for tok in doc) for doc in corpus]
+        scores = _overlap_scores(list(corpus), q_direct, q_syn_groups)
 
     ranked = sorted(zip(scores, sections, strict=True), key=lambda t: t[0], reverse=True)
     return [s for score, s in ranked[:k] if score > 0]
