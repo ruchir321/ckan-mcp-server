@@ -279,7 +279,7 @@ def test_live_html_colloquial_queries_recover_with_hybrid_fusion_and_rerank():
 @pytest.mark.hybrid_models
 def test_real_local_dense_and_cross_encoder_eval():
     """Opt-in real local dense encoder + CrossEncoder comparison (CKAN_RUN_HYBRID_EVAL=1)."""
-    if os.getenv("CKAN_RUN_HYBRID_EVAL", "").strip().lower() not in ("1", "true", "yes"):
+    if os.getenv("CKAN_RUN_HYBRID_EVAL", "").strip().lower() not in ("1", "true", "yes", "on"):
         pytest.skip("Set CKAN_RUN_HYBRID_EVAL=1 to run local dense + CrossEncoder eval")
     if importlib.util.find_spec("sentence_transformers") is None:
         pytest.skip("Optional [hybrid] dependencies not installed")

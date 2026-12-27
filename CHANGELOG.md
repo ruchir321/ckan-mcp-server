@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## [Unreleased]
+
+* ENH: Surface structured crawl `coverage` manifests (`fetched`, `skipped`, `unvisited`, `by_stage`, `skipped_urls`, optional `skipped_urls_truncated`) in `ckan_fetch_dataset_docs` and `ckan_search_dataset_docs`, validate `max_pages` (`1..25`) and `max_depth` (`0..4`, default `2`) before cache hits, and harden redirect, robots.txt, and malformed-link handling
+* ENH: Enforce symmetric serialized JSON response budgets (`60,000` chars for `ckan_fetch_dataset_docs`, `30,000` chars for `ckan_search_dataset_docs` with `k` clamped `1..10` and `MAX_ECHOED_QUERY_CHARS=1000`), hard `1,200`-char section chunk limits, binary-search fair list trimming, and `ckan_read_web_document` `max_chars` (`1..30000`) truncation notices with `total_chars`
+* ENH: Canonicalize crawl and seed URLs (stripping tracking query parameters without re-encoding preserved parameters, normalizing default ports and root paths, guarding malformed URLs) and deduplicate pages and sections by whitespace- and case-normalized SHA-256 content hashes while preserving query-matching headings
+* ENH: Discover documentation PDF resources from CKAN `resources`, add generic PDF heading detection with TOC/date/page-header/unit guards, and report empty or image-only PDFs under `coverage` `extract` skips
+* ENH: Add zero-dependency lexical normalization (NFKC, Unicode hyphens, Canadian/US spelling equivalences, morphological stemming, capped per-term weighted generic synonyms, non-negative BM25 IDF floor) and a 25-task offline retrieval evaluation suite
+* ENH: Add optional `[hybrid]` extra (`make sync-hybrid`) for local dense RRF retrieval (`hybrid`) and bounded top-15 cross-encoder reranking (`hybrid-rerank`), with `repo_id@revision` model pinning, `HF_HUB_OFFLINE`, bounded LRU embedding and backend caches, graceful fallback (`hybrid-rerank` to `hybrid` on reranker failure, dense failure to `lexical`), and `retrieval_mode` in `ckan://config`
+* FIX: Align `tests/Dockerfile` and `docs/chatgpt-tunnel.md` to `uv sync --extra dev --frozen` so default installs stay zero-ML
+
 2026-11-12 - v1.3.0
 
 * Includes the 2026-09-30 and 2026-06-21 unreleased changes below.

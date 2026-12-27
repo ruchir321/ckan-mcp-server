@@ -1,13 +1,15 @@
 """Document retrieval, extraction, crawling, and ranking for CKAN links.
 
-CKAN datasets reference an authoritative prose/legal source in their metadata
-(`information_url`, plus links inside `notes`). This module discovers those links,
-crawls the linked page and its in-scope subpages (HTML + PDF), and exposes the
-extracted text for grounded, citable retrieval.
+CKAN datasets reference authoritative prose and legal sources in their metadata
+(`information_url`, links inside `notes`, and documentation PDF resources). This
+module discovers those links, crawls each linked page and its in-scope subpages
+(HTML + PDF), and exposes extracted text for grounded, citable retrieval.
 
-Staged retrieval, per-dataset on demand. Tier 0 = fetch pages
-for in-context reading; Tier 1 = section-aware BM25 keyword retrieval. No vector
-store. An in-process TTL cache avoids re-crawling within a session.
+Staged retrieval, per-dataset on demand. Tier 0 fetches pages for in-context
+reading; Tier 1 runs section-aware lexical BM25 retrieval by default, with
+optional local dense RRF and cross-encoder reranking via `retrieval.py` when
+the `[hybrid]` extra is installed. An in-process TTL cache avoids re-crawling
+within a session.
 """
 
 import asyncio

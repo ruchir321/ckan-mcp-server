@@ -3,7 +3,7 @@
 [![CI](https://github.com/ruchir321/ckan-mcp-server/actions/workflows/ci.yml/badge.svg)](https://github.com/ruchir321/ckan-mcp-server/actions/workflows/ci.yml)
 ![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-blue)
 ![FastMCP 3.4+](https://img.shields.io/badge/FastMCP-3.4%2B-0b7285)
-![110 offline tests](https://img.shields.io/badge/tests-110%20offline%20passing-2f9e44)
+![201 offline tests](https://img.shields.io/badge/tests-201%20offline%20passing-2f9e44)
 [![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-orange)](LICENSE)
 
 Read-only Model Context Protocol (MCP) server for CKAN open-data portals, pairing a lean 8-tool core with a separate Toronto Open Data Agent Skill ([`skills/toronto-open-data/SKILL.md`](skills/toronto-open-data/SKILL.md)).
@@ -14,7 +14,7 @@ Read the architecture and engineering case study at [ruchir321.github.io/project
 flowchart LR
     Client["MCP Client + SKILL.md<br/>(Claude, Cursor, ChatGPT)"] --> Tools["8 Default Read-Only Tools<br/>(FastMCP 3.4+ / stdio or HTTP)"]
     Tools --> CKAN["CKAN Action API<br/>(package_search, package_show, datastore_search)"]
-    Tools --> Crawler["SSRF-Safe Crawler + Pure-Python Okapi BM25<br/>(HTML/PDF extraction, cited passages)"]
+    Tools --> Crawler["SSRF-Safe Crawler + BM25 / Optional Local Hybrid<br/>(HTML/PDF extraction, coverage manifest, cited passages)"]
 ```
 
 ## 60-second quick start
@@ -54,7 +54,7 @@ uv sync --extra dev --extra hybrid --frozen
 }
 ```
 
-3. Verify the offline test suite (110 tests, zero network calls):
+3. Verify the offline test suite (201 offline tests passing, 1 opt-in `hybrid_models` eval skipped by default, zero network calls):
 
 ```bash
 uv run --frozen pytest
@@ -138,8 +138,8 @@ Set environment variables in the process environment (the server never auto-load
 - `CKAN_API_KEY`: (Optional) CKAN API key for reading protected datasets; unneeded for public Toronto Open Data.
 - `CKAN_DOC_ALLOWED_HOSTS`: (Optional) Comma-separated allowlist of hostnames the document tools may fetch. By default, public `http(s)` hosts are allowed and private, loopback, and link-local IP ranges are blocked (SSRF protection).
 - `CKAN_EXPOSE_ALL_TOOLS`: (Optional) Set to `1` to register the additional lower-frequency list and health endpoints alongside the 8 default tools.
-- `CKAN_RETRIEVAL_MODE`: (Optional) Document search mode for `ckan_search_dataset_docs`: `lexical` (default, zero-ML BM25), `hybrid` (BM25 + local dense RRF using `BAAI/bge-small-en-v1.5`), or `hybrid-rerank` (adds local cross-encoder reranking of the top 15 RRF candidates using `cross-encoder/ms-marco-MiniLM-L6-v2`). Requires the `[hybrid]` extra and falls back cleanly to `lexical` when ML packages or models are unavailable.
-- `CKAN_DENSE_MODEL` / `CKAN_RERANK_MODEL` / `CKAN_MIN_DENSE_COSINE`: (Optional) Override the default local dense encoder, cross-encoder model identifier, or minimum dense cosine similarity threshold (default `0.60`, calibrated for `BAAI/bge-small-en-v1.5`; adjust if switching dense encoders, e.g., `0.25` for `lightonai/DenseOn`) used in `hybrid` and `hybrid-rerank` modes.
+- `CKAN_RETRIEVAL_MODE`: (Optional) Document search mode for `ckan_search_dataset_docs`: `lexical` (default, zero-ML BM25), `hybrid` (BM25 + local dense RRF using `BAAI/bge-small-en-v1.5`), or `hybrid-rerank` (adds local cross-encoder reranking of the top 15 RRF candidates using `cross-encoder/ms-marco-MiniLM-L6-v2`). Requires the `[hybrid]` extra. In `hybrid-rerank` mode, reranker-only failures fall back to `hybrid` RRF results; dense failures or missing `[hybrid]` packages fall back to `lexical`.
+- `CKAN_DENSE_MODEL` / `CKAN_RERANK_MODEL` / `CKAN_MIN_DENSE_COSINE`: (Optional) Override the default local dense encoder, cross-encoder model identifier, or minimum dense cosine similarity threshold (default `0.60`, calibrated for `BAAI/bge-small-en-v1.5`; adjust if switching dense encoders, e.g., `0.25` for `lightonai/DenseOn`) used in `hybrid` and `hybrid-rerank` modes. Model specs accept `repo_id@revision` pinning (local filesystem paths are preserved unchanged). Set `HF_HUB_OFFLINE=1` (accepts `1`, `true`, `yes`, `on`) to load only locally cached models without Hugging Face Hub network calls.
 
 Example:
 
@@ -168,11 +168,11 @@ DataStore `q` uses the portal's full-text index. A value visible in a preview ca
 
 **Grounded documentation**
 
-Read authoritative documents linked from dataset metadata (`information_url` and URLs in `notes`) so answers to legal or bylaw questions quote verified sources:
+Read authoritative documents linked from dataset metadata (`information_url`, URLs in `notes`, and documentation PDF resources such as READMEs, data dictionaries, methodologies, and bylaws) so answers to legal or bylaw questions quote verified sources:
 
-- `ckan_fetch_dataset_docs`: Crawl linked HTML and PDF documents (in-scope subpages) and return Markdown with source URLs. Output caps at 60,000 characters total (30,000 per page). Crawling follows redirects, scopes to the final URL, and skips non-document content types and files that fail extraction.
-- `ckan_search_dataset_docs`: Rank and return top-k matching passages using the built-in pure-Python Okapi BM25 scorer, each with its source URL and heading.
-- `ckan_read_web_document`: Fetch a single public URL as clean Markdown (subject to the SSRF guard and optional `CKAN_DOC_ALLOWED_HOSTS`).
+- `ckan_fetch_dataset_docs`: Crawl linked HTML and PDF documents (in-scope subpages; `max_pages` defaults to `10` and accepts `1..25`) and return Markdown with source URLs plus a structured `coverage` manifest (`fetched`, `skipped`, `unvisited`, `by_stage`, `skipped_urls`, and optional `skipped_urls_truncated`). Serialized JSON output caps at 60,000 characters total including metadata and coverage (30,000 characters per page). Crawling canonicalizes URLs (stripping tracking parameters such as `utm_*`, `wt.*`, `fbclid`, and `gclid`, normalizing default ports and root paths), deduplicates pages by SHA-256 content hash, follows redirects with final-URL scoping, and skips non-document content types or unreadable files.
+- `ckan_search_dataset_docs`: Rank and return up to `k` matching passages (default `5`, clamped `1..10`) with source URL, heading, and crawl `coverage` manifest. Serialized JSON output caps at 30,000 characters (echoed query capped at 1,000 characters), sections are chunked to a 1,200-character ceiling with generic PDF heading detection, and lexical BM25 applies NFKC normalization, morphological stemming, and capped weighted generic synonyms. Optional `hybrid` and `hybrid-rerank` modes fuse local dense embeddings via RRF and rerank the top 15 candidates (`hybrid-rerank` falls back to `hybrid` on reranker failure and `lexical` on dense failure).
+- `ckan_read_web_document`: Fetch a single public URL (HTML or PDF) as clean Markdown (subject to the SSRF guard and optional `CKAN_DOC_ALLOWED_HOSTS`), with `max_chars` (default and max 30,000, clamped `1..30000`) and a truncation notice reporting `total_chars` and a `ckan_search_dataset_docs` hint when truncated.
 
 ### Additional tools (`CKAN_EXPOSE_ALL_TOOLS=1`)
 
@@ -188,7 +188,7 @@ All tools advertise MCP annotations `readOnlyHint=true`, `destructiveHint=false`
 
 ## Resources
 
-- `ckan://config`: Current server configuration (`base_url` and `api_key_configured` flag).
+- `ckan://config`: Current server configuration (`base_url`, `api_key_configured`, and `retrieval_mode`).
 
 ## Running the server in other environments
 
@@ -223,7 +223,14 @@ uv sync --extra dev --frozen
 make check
 ```
 
-`make check` runs `uv run ruff check .`, `uv run ruff format --check .`, and `uv run pytest -q`. The 110-test default suite runs offline and exercises MCP tool discovery, tool calls, SSRF/crawler boundaries, BM25 ranking, and Streamable HTTP initialization through an in-process ASGI client without opening a listening socket. Passing offline tests does not check live portal availability.
+`make check` runs `uv run ruff check .`, `uv run ruff format --check .`, and `uv run pytest -q`. The default offline suite (201 passing tests, plus 1 opt-in `hybrid_models` eval skipped by default) runs offline and exercises MCP tool discovery, tool calls, SSRF/crawler boundaries, coverage manifests, output budgets, PDF heading extraction, lexical BM25 + synonym ranking, optional hybrid retrieval fallbacks, and Streamable HTTP initialization through an in-process ASGI client without opening a listening socket. Passing offline tests does not check live portal availability.
+
+To run the opt-in real local dense and cross-encoder model evaluation:
+
+```bash
+make sync-hybrid
+CKAN_RUN_HYBRID_EVAL=1 uv run pytest -m hybrid_models
+```
 
 The default transport is `stdio`. Setting `MCP_TRANSPORT=http` enables Streamable HTTP at `/mcp` (`MCP_HOST` defaults to `127.0.0.1` and `MCP_PORT` defaults to `8000`). `MCP_TRANSPORT=sse` remains available for legacy clients. Check running services and choose an unused port before starting HTTP. The Compose HTTP profile binds port 8000 to loopback only and carries no application authentication; review access controls before exposing it beyond loopback.
 
