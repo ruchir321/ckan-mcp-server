@@ -19,6 +19,6 @@ COPY --chown=app:app ckan_mcp_server ./ckan_mcp_server
 COPY --chown=app:app tests ./tests
 
 USER app
-RUN uv sync --all-extras --frozen
+RUN uv sync --extra dev --frozen
 
 CMD ["uv", "run", "pytest", "-q"]
