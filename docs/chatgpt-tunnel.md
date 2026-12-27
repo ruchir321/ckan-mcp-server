@@ -9,7 +9,7 @@ You need ChatGPT developer-mode access. Packaging the Toronto workflow also need
 Install Python 3.13 or higher and [`uv`](https://docs.astral.sh/uv/), then run from the repository root:
 
 ```bash
-uv sync --all-extras --frozen
+uv sync --extra dev --frozen
 ```
 
 This creates the virtual environment used by the tunnel helper. Toronto public data needs no CKAN API key. See [Configuration](../README.md#configuration) if you target a different portal.

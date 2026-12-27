@@ -40,10 +40,14 @@ aiohttp.ClientResponse.__init__ = _compatible_client_response_init
 
 
 @pytest.fixture(autouse=True)
-def stub_dns(monkeypatch):
+def stub_dns(monkeypatch, request):
     """Keep the SSRF guard offline-deterministic: resolve every host to a fixed
     public IP so the mocked crawler isn't blocked and no real DNS is hit. Tests
-    that exercise is_safe_url's IP logic override this with their own mock."""
+    that exercise is_safe_url's IP logic override this with their own mock.
+    Opt-in `hybrid_models` eval tests are exempted so clean-room runs can fetch
+    HuggingFace weights when not pre-cached."""
+    if request.node.get_closest_marker("hybrid_models") is not None:
+        return
 
     def fake_getaddrinfo(host, *args, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]

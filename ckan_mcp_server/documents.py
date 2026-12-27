@@ -1,13 +1,15 @@
 """Document retrieval, extraction, crawling, and ranking for CKAN links.
 
-CKAN datasets reference an authoritative prose/legal source in their metadata
-(`information_url`, plus links inside `notes`). This module discovers those links,
-crawls the linked page and its in-scope subpages (HTML + PDF), and exposes the
-extracted text for grounded, citable retrieval.
+CKAN datasets reference authoritative prose and legal sources in their metadata
+(`information_url`, links inside `notes`, and documentation PDF resources). This
+module discovers those links, crawls each linked page and its in-scope subpages
+(HTML + PDF), and exposes extracted text for grounded, citable retrieval.
 
-Staged retrieval, per-dataset on demand. Tier 0 = fetch pages
-for in-context reading; Tier 1 = section-aware BM25 keyword retrieval. No vector
-store. An in-process TTL cache avoids re-crawling within a session.
+Staged retrieval, per-dataset on demand. Tier 0 fetches pages for in-context
+reading; Tier 1 runs section-aware lexical BM25 retrieval by default, with
+optional local dense RRF and cross-encoder reranking via `retrieval.py` when
+the `[hybrid]` extra is installed. An in-process TTL cache avoids re-crawling
+within a session.
 """
 
 import asyncio
@@ -34,6 +36,8 @@ import certifi
 import markdownify
 from bs4 import BeautifulSoup
 from pypdf import PdfReader
+
+from . import retrieval
 
 logger = logging.getLogger("mcp-ckan-server.scraper")
 
@@ -1485,8 +1489,22 @@ def _overlap_scores(
     return scores
 
 
-def rank_sections(pages: list[Page], query: str, k: int = 5) -> list[Section]:
-    """Return the top-k sections most relevant to `query` via BM25 (score > 0)."""
+def rank_sections(
+    pages: list[Page],
+    query: str,
+    k: int = 5,
+    *,
+    mode: str | None = None,
+    dense_backend: retrieval.DenseBackend | None = None,
+    rerank_backend: retrieval.RerankBackend | None = None,
+) -> list[Section]:
+    """Return the top-k sections most relevant to `query`.
+
+    Defaults to zero-dependency BM25 (`lexical`). When `CKAN_RETRIEVAL_MODE`
+    (or `mode`) is `hybrid` or `hybrid-rerank`, fuses BM25 with local dense
+    embeddings via RRF (top 15 candidates) and optionally cross-encoder reranks
+    those candidates, falling back cleanly to lexical BM25 when unavailable.
+    """
     q_direct, q_syn_groups = _expand_query(query)
     if k <= 0 or not q_direct:
         return []
@@ -1520,5 +1538,20 @@ def rank_sections(pages: list[Page], query: str, k: int = 5) -> list[Section]:
     if not scores or max(scores) <= 0:
         scores = _overlap_scores(list(corpus), q_direct, q_syn_groups)
 
-    ranked = sorted(zip(scores, sections, strict=True), key=lambda t: t[0], reverse=True)
-    return [s for score, s in ranked[:k] if score > 0]
+    section_list = list(sections)
+    resolved_mode = retrieval.get_retrieval_mode(mode)
+    if resolved_mode == retrieval.RETRIEVAL_MODE_LEXICAL:
+        ranked = sorted(zip(scores, section_list, strict=True), key=lambda t: t[0], reverse=True)
+        return [s for score, s in ranked[:k] if score > 0]
+
+    texts = [f"{s.heading}\n{s.text}" if s.heading else s.text for s in section_list]
+    indices = retrieval.select_indices(
+        texts,
+        scores,
+        query,
+        k,
+        mode=resolved_mode,
+        dense_backend=dense_backend,
+        rerank_backend=rerank_backend,
+    )
+    return [section_list[i] for i in indices]
