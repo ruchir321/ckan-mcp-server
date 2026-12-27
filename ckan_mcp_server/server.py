@@ -417,10 +417,10 @@ async def ckan_fetch_dataset_docs(
     for specific passages.
     """
     seeds = await _dataset_doc_seeds(dataset_id)
-    pages = await documents.gather_dataset_pages(seeds, max_pages=max_pages)
+    crawl_result = await documents.gather_dataset_pages(seeds, max_pages=max_pages)
     remaining = MAX_DOCS_RESPONSE_CHARS
     out_pages = []
-    for p in pages:
+    for p in crawl_result.pages:
         take = min(len(p.text), MAX_DOCUMENT_CHARS, remaining)
         remaining -= take
         out_pages.append(
@@ -439,6 +439,7 @@ async def ckan_fetch_dataset_docs(
         "seed_urls": seeds,
         "pages": out_pages,
         "truncated": truncated,
+        "coverage": crawl_result.coverage_summary(),
     }
     if truncated:
         result["note"] = (
@@ -459,18 +460,20 @@ async def ckan_search_dataset_docs(
     Search a dataset's linked documentation for passages relevant to `query`.
 
     Crawls the dataset's external links (cached per session) and returns the
-    top-k matching sections, each with its source URL and heading. Answer only
-    from these passages, quote verbatim, and cite the URL; if nothing is
-    returned, say the source does not cover it.
+    top-k matching sections, each with its source URL and heading, plus a
+    `coverage` manifest of fetched and skipped URLs. Answer only from these
+    passages, quote verbatim, and cite the URL; if nothing is returned, check
+    `coverage` before stating that the source does not cover it.
     """
     seeds = await _dataset_doc_seeds(dataset_id)
-    pages = await documents.gather_dataset_pages(seeds, max_pages=max_pages)
-    sections = documents.rank_sections(pages, query, k=k)
+    crawl_result = await documents.gather_dataset_pages(seeds, max_pages=max_pages)
+    sections = documents.rank_sections(crawl_result.pages, query, k=k)
     return {
         "dataset_id": dataset_id,
         "query": query,
         "seed_urls": seeds,
         "results": [{"url": s.url, "heading": s.heading, "text": s.text} for s in sections],
+        "coverage": crawl_result.coverage_summary(),
     }
 
 

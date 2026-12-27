@@ -30,3 +30,6 @@ docs/*
 !docs/research/
 docs/research/*
 !docs/research/toronto-gallery-capability-gaps.md
+
+# Local forensic audits and compiled PDF reports
+reports/
