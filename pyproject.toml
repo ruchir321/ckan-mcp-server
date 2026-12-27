@@ -54,7 +54,7 @@ packages = ["ckan_mcp_server"]
 asyncio_mode = "auto"
 testpaths = ["tests"]
 markers = [
-    "hybrid_models: live local DenseOn and CrossEncoder evaluation (opt-in via CKAN_RUN_HYBRID_EVAL=1)",
+    "hybrid_models: live local dense encoder and CrossEncoder evaluation (opt-in via CKAN_RUN_HYBRID_EVAL=1)",
 ]
 
 [tool.uv]

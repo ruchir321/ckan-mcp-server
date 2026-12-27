@@ -31,15 +31,20 @@ VALID_RETRIEVAL_MODES = frozenset(
     }
 )
 
-DEFAULT_DENSE_MODEL = "lightonai/DenseOn"
+DEFAULT_DENSE_MODEL = "BAAI/bge-small-en-v1.5"
 DEFAULT_RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L6-v2"
 
 # Standard Reciprocal Rank Fusion constant and bounded candidate pool size.
 RRF_K = 60
-CANDIDATE_POOL_SIZE = 20
-# Minimum cosine similarity for a dense-only candidate to enter fusion, preventing
-# completely unrelated queries from surfacing random chunks with no lexical match.
-MIN_DENSE_COSINE = 0.25
+CANDIDATE_POOL_SIZE = 15
+# Minimum cosine similarity for a dense-only candidate to enter fusion, calibrated
+# for the default BAAI/bge-small-en-v1.5 encoder so unrelated queries return empty.
+# Override via CKAN_MIN_DENSE_COSINE when switching dense encoders.
+MIN_DENSE_COSINE = 0.60
+
+# Cooldown (seconds) before retrying a model backend after a load failure, so
+# unreachable Hub or offline runs fall back immediately instead of blocking every query.
+LOAD_FAILURE_COOLDOWN = 60.0
 
 # Per-section embedding cache matching the 30-minute document crawl TTL.
 EMBED_CACHE_TTL = 1800
@@ -82,7 +87,7 @@ def _parse_model_spec(model_spec: str) -> tuple[str, str | None]:
 
 
 class _SentenceTransformerDenseBackend:
-    """Lazy SentenceTransformer wrapper (default: lightonai/DenseOn)."""
+    """Lazy SentenceTransformer wrapper (default: BAAI/bge-small-en-v1.5)."""
 
     def __init__(self, model_name: str) -> None:
         self.model_name = model_name
@@ -90,6 +95,8 @@ class _SentenceTransformerDenseBackend:
         self._infer_lock = threading.Lock()
         self._model: Any = None
         self._prompts: dict[str, str] = {}
+        self._last_load_error: Exception | None = None
+        self._last_load_failed_at: float | None = None
 
     def _load(self) -> Any:
         if self._model is not None:
@@ -97,20 +104,35 @@ class _SentenceTransformerDenseBackend:
         with self._lock:
             if self._model is not None:
                 return self._model
-            from sentence_transformers import SentenceTransformer
-
-            repo_id, revision = _parse_model_spec(self.model_name)
-            load_kwargs: dict[str, Any] = {}
-            if revision is not None:
-                load_kwargs["revision"] = revision
+            if (
+                self._last_load_failed_at is not None
+                and time.time() - self._last_load_failed_at < LOAD_FAILURE_COOLDOWN
+            ):
+                raise RuntimeError(
+                    f"Dense model {self.model_name!r} load skipped during cooldown after "
+                    f"previous failure: {self._last_load_error}"
+                ) from self._last_load_error
             try:
-                model = SentenceTransformer(repo_id, local_files_only=True, **load_kwargs)
-            except OSError:
-                if _is_hf_offline():
-                    raise
-                model = SentenceTransformer(repo_id, **load_kwargs)
+                from sentence_transformers import SentenceTransformer
+
+                repo_id, revision = _parse_model_spec(self.model_name)
+                load_kwargs: dict[str, Any] = {}
+                if revision is not None:
+                    load_kwargs["revision"] = revision
+                try:
+                    model = SentenceTransformer(repo_id, local_files_only=True, **load_kwargs)
+                except OSError:
+                    if _is_hf_offline():
+                        raise
+                    model = SentenceTransformer(repo_id, **load_kwargs)
+            except Exception as exc:
+                self._last_load_error = exc
+                self._last_load_failed_at = time.time()
+                raise
             prompts = getattr(model, "prompts", None)
             self._prompts = dict(prompts) if isinstance(prompts, dict) else {}
+            self._last_load_error = None
+            self._last_load_failed_at = None
             self._model = model
             return self._model
 
@@ -145,6 +167,8 @@ class _CrossEncoderRerankBackend:
         self._lock = threading.Lock()
         self._infer_lock = threading.Lock()
         self._model: Any = None
+        self._last_load_error: Exception | None = None
+        self._last_load_failed_at: float | None = None
 
     def _load(self) -> Any:
         if self._model is not None:
@@ -152,18 +176,34 @@ class _CrossEncoderRerankBackend:
         with self._lock:
             if self._model is not None:
                 return self._model
-            from sentence_transformers import CrossEncoder
-
-            repo_id, revision = _parse_model_spec(self.model_name)
-            load_kwargs: dict[str, Any] = {}
-            if revision is not None:
-                load_kwargs["revision"] = revision
+            if (
+                self._last_load_failed_at is not None
+                and time.time() - self._last_load_failed_at < LOAD_FAILURE_COOLDOWN
+            ):
+                raise RuntimeError(
+                    f"Rerank model {self.model_name!r} load skipped during cooldown after "
+                    f"previous failure: {self._last_load_error}"
+                ) from self._last_load_error
             try:
-                self._model = CrossEncoder(repo_id, local_files_only=True, **load_kwargs)
-            except OSError:
-                if _is_hf_offline():
-                    raise
-                self._model = CrossEncoder(repo_id, **load_kwargs)
+                from sentence_transformers import CrossEncoder
+
+                repo_id, revision = _parse_model_spec(self.model_name)
+                load_kwargs: dict[str, Any] = {}
+                if revision is not None:
+                    load_kwargs["revision"] = revision
+                try:
+                    model = CrossEncoder(repo_id, local_files_only=True, **load_kwargs)
+                except OSError:
+                    if _is_hf_offline():
+                        raise
+                    model = CrossEncoder(repo_id, **load_kwargs)
+            except Exception as exc:
+                self._last_load_error = exc
+                self._last_load_failed_at = time.time()
+                raise
+            self._last_load_error = None
+            self._last_load_failed_at = None
+            self._model = model
             return self._model
 
     def score(self, query: str, texts: list[str]) -> list[float]:
@@ -212,6 +252,32 @@ def get_dense_model_name() -> str:
 
 def get_rerank_model_name() -> str:
     return (os.getenv("CKAN_RERANK_MODEL") or DEFAULT_RERANK_MODEL).strip() or DEFAULT_RERANK_MODEL
+
+
+def get_min_dense_cosine(min_cosine: float | None = None) -> float:
+    """Resolve the minimum dense cosine threshold from an argument or CKAN_MIN_DENSE_COSINE."""
+    if min_cosine is not None:
+        return min_cosine
+    raw = os.getenv("CKAN_MIN_DENSE_COSINE", "").strip()
+    if not raw:
+        return MIN_DENSE_COSINE
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid CKAN_MIN_DENSE_COSINE=%r; falling back to %s",
+            raw,
+            MIN_DENSE_COSINE,
+        )
+        return MIN_DENSE_COSINE
+    if not math.isfinite(value) or not -1.0 <= value <= 1.0:
+        logger.warning(
+            "Out-of-range CKAN_MIN_DENSE_COSINE=%r; falling back to %s",
+            raw,
+            MIN_DENSE_COSINE,
+        )
+        return MIN_DENSE_COSINE
+    return value
 
 
 def _get_dense_backend(model_name: str | None = None) -> DenseBackend:
@@ -396,7 +462,7 @@ def select_indices(
     *,
     mode: str | None = None,
     candidate_pool: int = CANDIDATE_POOL_SIZE,
-    min_dense_cosine: float = MIN_DENSE_COSINE,
+    min_dense_cosine: float | None = None,
     dense_backend: DenseBackend | None = None,
     rerank_backend: RerankBackend | None = None,
 ) -> list[int]:
@@ -415,10 +481,11 @@ def select_indices(
     if resolved_mode == RETRIEVAL_MODE_LEXICAL:
         return lex_top[:k]
 
+    resolved_min_cosine = get_min_dense_cosine(min_dense_cosine)
     try:
         encoder = dense_backend or _get_dense_backend()
         dense_top, dense_sims = _dense_rank(
-            query, texts, encoder, limit=pool, min_cosine=min_dense_cosine
+            query, texts, encoder, limit=pool, min_cosine=resolved_min_cosine
         )
     except Exception as exc:
         logger.warning(
@@ -440,7 +507,7 @@ def select_indices(
     if resolved_mode == RETRIEVAL_MODE_HYBRID:
         return fused[:k]
 
-    # hybrid-rerank: rerank only the bounded top-15..20 fused candidates locally.
+    # hybrid-rerank: rerank only the bounded top-15 fused candidates locally.
     try:
         reranker = rerank_backend or _get_rerank_backend()
         candidate_texts = [texts[idx] for idx in fused]

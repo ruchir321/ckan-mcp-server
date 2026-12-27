@@ -138,8 +138,8 @@ Set environment variables in the process environment (the server never auto-load
 - `CKAN_API_KEY`: (Optional) CKAN API key for reading protected datasets; unneeded for public Toronto Open Data.
 - `CKAN_DOC_ALLOWED_HOSTS`: (Optional) Comma-separated allowlist of hostnames the document tools may fetch. By default, public `http(s)` hosts are allowed and private, loopback, and link-local IP ranges are blocked (SSRF protection).
 - `CKAN_EXPOSE_ALL_TOOLS`: (Optional) Set to `1` to register the additional lower-frequency list and health endpoints alongside the 8 default tools.
-- `CKAN_RETRIEVAL_MODE`: (Optional) Document search mode for `ckan_search_dataset_docs`: `lexical` (default, zero-ML BM25), `hybrid` (BM25 + local dense RRF using `lightonai/DenseOn`), or `hybrid-rerank` (adds local cross-encoder reranking of the top 20 RRF candidates using `cross-encoder/ms-marco-MiniLM-L6-v2`). Requires the `[hybrid]` extra and falls back cleanly to `lexical` when ML packages or models are unavailable.
-- `CKAN_DENSE_MODEL` / `CKAN_RERANK_MODEL`: (Optional) Override the default local dense encoder or cross-encoder model identifier used in `hybrid` and `hybrid-rerank` modes.
+- `CKAN_RETRIEVAL_MODE`: (Optional) Document search mode for `ckan_search_dataset_docs`: `lexical` (default, zero-ML BM25), `hybrid` (BM25 + local dense RRF using `BAAI/bge-small-en-v1.5`), or `hybrid-rerank` (adds local cross-encoder reranking of the top 15 RRF candidates using `cross-encoder/ms-marco-MiniLM-L6-v2`). Requires the `[hybrid]` extra and falls back cleanly to `lexical` when ML packages or models are unavailable.
+- `CKAN_DENSE_MODEL` / `CKAN_RERANK_MODEL` / `CKAN_MIN_DENSE_COSINE`: (Optional) Override the default local dense encoder, cross-encoder model identifier, or minimum dense cosine similarity threshold (default `0.60`, calibrated for `BAAI/bge-small-en-v1.5`; adjust if switching dense encoders, e.g., `0.25` for `lightonai/DenseOn`) used in `hybrid` and `hybrid-rerank` modes.
 
 Example:
 

@@ -344,7 +344,75 @@ def test_hybrid_mode_respects_min_dense_cosine_for_unrelated_queries():
     assert hits == []
 
 
-def test_hybrid_rerank_only_reranks_top_20_candidates_and_returns_k():
+def test_get_min_dense_cosine_parsing_and_fallback(monkeypatch, caplog):
+    monkeypatch.delenv("CKAN_MIN_DENSE_COSINE", raising=False)
+    assert retrieval.get_min_dense_cosine() == retrieval.MIN_DENSE_COSINE
+
+    monkeypatch.setenv("CKAN_MIN_DENSE_COSINE", "0.35")
+    assert retrieval.get_min_dense_cosine() == pytest.approx(0.35)
+
+    monkeypatch.setenv("CKAN_MIN_DENSE_COSINE", "not-a-float")
+    with caplog.at_level("WARNING"):
+        assert retrieval.get_min_dense_cosine() == retrieval.MIN_DENSE_COSINE
+    assert "Invalid CKAN_MIN_DENSE_COSINE" in caplog.text
+
+    caplog.clear()
+    monkeypatch.setenv("CKAN_MIN_DENSE_COSINE", "1.5")
+    with caplog.at_level("WARNING"):
+        assert retrieval.get_min_dense_cosine() == retrieval.MIN_DENSE_COSINE
+    assert "Out-of-range CKAN_MIN_DENSE_COSINE" in caplog.text
+
+    # Explicit argument overrides env var.
+    monkeypatch.setenv("CKAN_MIN_DENSE_COSINE", "0.35")
+    assert retrieval.get_min_dense_cosine(0.25) == pytest.approx(0.25)
+
+
+def test_load_failure_cooldown_skips_repeat_retries_until_expired(monkeypatch):
+    calls = {"st": 0, "ce": 0}
+    now = [1000.0]
+    monkeypatch.setattr(retrieval.time, "time", lambda: now[0])
+
+    class _FailingST:
+        def __init__(self, repo_id: str, **kwargs):
+            calls["st"] += 1
+            raise OSError("network unreachable")
+
+    class _FailingCE:
+        def __init__(self, repo_id: str, **kwargs):
+            calls["ce"] += 1
+            raise OSError("network unreachable")
+
+    fake_mod = types.SimpleNamespace(SentenceTransformer=_FailingST, CrossEncoder=_FailingCE)
+    monkeypatch.setitem(sys.modules, "sentence_transformers", fake_mod)
+
+    dense = retrieval._SentenceTransformerDenseBackend("BAAI/bge-small-en-v1.5")
+    rerank = retrieval._CrossEncoderRerankBackend("cross-encoder/ms-marco-MiniLM-L6-v2")
+
+    # First failed load attempts local_files_only=True then online fallback (2 attempts).
+    with pytest.raises(OSError):
+        dense.encode_queries(["q"])
+    assert calls["st"] == 2
+
+    # Second call within cooldown raises immediately without retrying SentenceTransformer.
+    with pytest.raises(RuntimeError, match="cooldown"):
+        dense.encode_queries(["q"])
+    assert calls["st"] == 2
+
+    # Advancing past LOAD_FAILURE_COOLDOWN allows a retry.
+    now[0] += retrieval.LOAD_FAILURE_COOLDOWN + 1.0
+    with pytest.raises(OSError):
+        dense.encode_queries(["q"])
+    assert calls["st"] == 4
+
+    with pytest.raises(OSError):
+        rerank.score("q", ["doc"])
+    assert calls["ce"] == 2
+    with pytest.raises(RuntimeError, match="cooldown"):
+        rerank.score("q", ["doc"])
+    assert calls["ce"] == 2
+
+
+def test_hybrid_rerank_only_reranks_bounded_pool_and_returns_k():
     sections_md = "\n\n".join(
         f"# Clause {i:02d}\nShort-term rental compliance clause {i:02d} details." for i in range(50)
     )

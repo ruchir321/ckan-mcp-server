@@ -5,7 +5,7 @@ documentation pages (`tests/evals/snapshots/short_term_rentals/`) through the
 real `html_to_markdown -> split_sections -> rank_sections` pipeline.
 
 Default offline checks run with zero ML dependencies. Opt-in real local model
-evaluation (`lightonai/DenseOn` + `cross-encoder/ms-marco-MiniLM-L6-v2`) runs
+evaluation (`BAAI/bge-small-en-v1.5` + `cross-encoder/ms-marco-MiniLM-L6-v2`) runs
 when `CKAN_RUN_HYBRID_EVAL=1` and the `[hybrid]` extra is installed.
 """
 
@@ -277,10 +277,10 @@ def test_live_html_colloquial_queries_recover_with_hybrid_fusion_and_rerank():
 
 
 @pytest.mark.hybrid_models
-def test_real_local_denseon_and_cross_encoder_eval():
-    """Opt-in real local DenseOn + CrossEncoder comparison (CKAN_RUN_HYBRID_EVAL=1)."""
+def test_real_local_dense_and_cross_encoder_eval():
+    """Opt-in real local dense encoder + CrossEncoder comparison (CKAN_RUN_HYBRID_EVAL=1)."""
     if os.getenv("CKAN_RUN_HYBRID_EVAL", "").strip().lower() not in ("1", "true", "yes"):
-        pytest.skip("Set CKAN_RUN_HYBRID_EVAL=1 to run local DenseOn + CrossEncoder eval")
+        pytest.skip("Set CKAN_RUN_HYBRID_EVAL=1 to run local dense + CrossEncoder eval")
     if importlib.util.find_spec("sentence_transformers") is None:
         pytest.skip("Optional [hybrid] dependencies not installed")
 

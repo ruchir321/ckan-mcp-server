@@ -1500,7 +1500,7 @@ def rank_sections(
 
     Defaults to zero-dependency BM25 (`lexical`). When `CKAN_RETRIEVAL_MODE`
     (or `mode`) is `hybrid` or `hybrid-rerank`, fuses BM25 with local dense
-    embeddings via RRF (top 20 candidates) and optionally cross-encoder reranks
+    embeddings via RRF (top 15 candidates) and optionally cross-encoder reranks
     those candidates, falling back cleanly to lexical BM25 when unavailable.
     """
     q_direct, q_syn_groups = _expand_query(query)
