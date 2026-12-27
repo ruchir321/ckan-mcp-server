@@ -24,7 +24,7 @@ import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import unquote_plus, urljoin, urlparse, urlunparse
+from urllib.parse import unquote, unquote_plus, urljoin, urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
 
 import aiohttp
@@ -153,10 +153,14 @@ def pdf_to_text(data: bytes) -> str:
         raise DocumentLimitError(f"PDF exceeds the {MAX_PDF_PAGES}-page limit")
     parts = []
     chars = 0
+    failed_pages = 0
+    last_exc: Exception | None = None
     for page in reader.pages:
         try:
             text = page.extract_text() or ""
-        except Exception:  # pragma: no cover - per-page extraction is best-effort
+        except Exception as exc:  # pragma: no cover - per-page extraction is best-effort
+            failed_pages += 1
+            last_exc = exc
             continue
         chars += len(text)
         if chars > MAX_PDF_TEXT_CHARS:
@@ -164,6 +168,8 @@ def pdf_to_text(data: bytes) -> str:
                 f"PDF extracted text exceeds the {MAX_PDF_TEXT_CHARS}-character limit"
             )
         parts.append(text)
+    if failed_pages and failed_pages == len(reader.pages) and last_exc is not None:
+        raise last_exc
     return "\n\n".join(p.strip() for p in parts if p.strip())
 
 
@@ -191,7 +197,11 @@ _HEADING_RE = re.compile(r"^#{1,6}\s+(.*)$", flags=re.MULTILINE)
 # 1) Structural divisions: ARTICLE IV, CHAPTER 12, PART 2 - General, SCHEDULE A, Section 5. Rules
 # 2) Statutory/code sections: § 12-4. Bicycle lanes, 545-1. Definitions
 # 3) Numbered technical headings: 1.1 Purpose, 2.3.1 Data Methodology
-_PDF_TOC_LEADER_RE = re.compile(r"(?:\.\s*){4,}\d+\s*$")
+_PDF_TOC_LEADER_RE = re.compile(
+    r"(?:(?:\.\s*){4,}|(?:\u2026\s*){2,}|(?:\u00b7\s*){4,})"
+    r"(?:[A-Za-z]-)?(?:\d+(?:-\d+)?|[ivxlcdm]+)\s*$",
+    flags=re.IGNORECASE,
+)
 _PDF_DATE_ONLY_RE = re.compile(
     r"^(?:"
     r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
@@ -202,19 +212,66 @@ _PDF_DATE_ONLY_RE = re.compile(
     r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
     r"\.?,?\s+\d{4}"
     r"|\d{4}-\d{2}-\d{2}"
-    r")$",
+    r")\.?$",
     flags=re.IGNORECASE,
+)
+_PDF_PAGE_HEADER_RE = re.compile(r"^Page\s+\d+(?:\s+of\s+\d+)?\.?$", flags=re.IGNORECASE)
+_PDF_ROMAN_NUMERAL_RE = re.compile(
+    r"^M{0,3}(?:CM|CD|D?C{0,3})(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$"
+)
+_PDF_QUANTITY_UNIT_WORDS = frozenset(
+    {
+        "percent",
+        "percentage",
+        "million",
+        "billion",
+        "trillion",
+        "thousand",
+        "km",
+        "kilometres",
+        "kilometers",
+        "metres",
+        "meters",
+        "cm",
+        "mm",
+        "miles",
+        "feet",
+        "inches",
+        "hectares",
+        "acres",
+        "tonnes",
+        "tons",
+        "kg",
+        "grams",
+        "litres",
+        "liters",
+        "dollars",
+        "cents",
+        "hours",
+        "minutes",
+        "seconds",
+        "days",
+        "weeks",
+        "months",
+        "years",
+        "mb",
+        "gb",
+        "tb",
+    }
 )
 _PDF_DIVISION_HEADING_RE = re.compile(
     r"^(?:ARTICLE|CHAPTER|PART|DIVISION|SCHEDULE|APPENDIX|ANNEX|SECTION|SUBSECTION)\s+"
-    r"(?P<id>[IVXLCDM]+|\d+(?:[.-]\d+)*|[A-Z])"
+    r"(?P<id>[IVXLCDM]+|\d+(?:[.-]\d+)*[A-Z]?|[A-Z])"
     r"(?P<rest>\s*$|(?:\s*[:.\-\u2013\u2014]\s*|\s+)[^\n]*)$",
     flags=re.IGNORECASE,
 )
 _PDF_CODE_SECTION_RE = re.compile(
-    r"^(?:\u00a7+\s*)?(\d{1,4})-(\d{1,4})(?:\.\d+)?[A-Za-z]?\.?\s+([A-Z\"'(\u201c][^\n]*)$"
+    r"^(?P<sym>\u00a7+\s*)?(?P<first>\d{1,4})-(?P<second>\d{1,4})(?:\.\d+)?[A-Za-z]?"
+    r"(?P<dot>\.?)\s+(?P<title>[A-Z\"'(\u201c][^\n]*)$"
 )
-_PDF_NUMBERED_HEADING_RE = re.compile(r"^\d{1,2}\.\d{1,2}(?:\.\d{1,2})?\.?\s+([A-Z][^\n]*)$")
+_PDF_NUMBERED_HEADING_RE = re.compile(
+    r"^(?P<num>\d{1,2}\.\d{1,2}(?:\.\d{1,2})?)(?P<dot>\.?)\s+(?P<title>[A-Z][^\n]*)$"
+)
 _MAX_PDF_HEADING_CHARS = 120
 _MAX_PDF_HEADING_WORDS = 16
 
@@ -235,7 +292,12 @@ def _match_pdf_heading(line: str) -> str | None:
         if not stripped[0].isupper():
             return None
         div_id = m_div.group("id")
-        if len(div_id) == 1 and div_id.isalpha() and not div_id.isupper():
+        if div_id.isalpha():
+            if not div_id.isupper():
+                return None
+            if len(div_id) > 1 and not _PDF_ROMAN_NUMERAL_RE.match(div_id):
+                return None
+        elif div_id[-1].isalpha() and not div_id[-1].isupper():
             return None
         rest = m_div.group("rest").lstrip(" \t:.-–—")
         if rest:
@@ -247,17 +309,31 @@ def _match_pdf_heading(line: str) -> str | None:
 
     m_code = _PDF_CODE_SECTION_RE.match(stripped)
     if m_code:
-        first, second, title = int(m_code.group(1)), int(m_code.group(2)), m_code.group(3).strip()
-        if not stripped.startswith("\u00a7"):
-            # Reject year ranges such as "2020-2024 Summary" when no section symbol (§) is present.
-            if 1900 <= first <= 2100 and 1900 <= second <= 2100:
+        has_sym = bool(m_code.group("sym"))
+        first_str, second_str = m_code.group("first"), m_code.group("second")
+        first, second = int(first_str), int(second_str)
+        has_dot = bool(m_code.group("dot"))
+        title = m_code.group("title").strip()
+        # Reject running page-header dates/page numbers even when preceded by §.
+        if _PDF_DATE_ONLY_RE.match(title) or _PDF_PAGE_HEADER_RE.match(title):
+            return None
+        if not has_sym:
+            # Reject year ranges ("2020-2024 Summary", "2024-25 Fiscal Report") without §.
+            if 1900 <= first <= 2100 and (
+                1900 <= second <= 2100 or (len(second_str) == 2 and 0 <= second <= 99)
+            ):
                 return None
-            # Reject running page-header dates such as "12-4 July 30, 2026".
-            if _PDF_DATE_ONLY_RE.match(title):
+            first_word = title.split(None, 1)[0].rstrip(".,;:").lower()
+            if not has_dot and first_word in _PDF_QUANTITY_UNIT_WORDS:
                 return None
         return stripped
 
-    if _PDF_NUMBERED_HEADING_RE.match(stripped):
+    m_num = _PDF_NUMBERED_HEADING_RE.match(stripped)
+    if m_num:
+        num, has_dot, title = m_num.group("num"), bool(m_num.group("dot")), m_num.group("title")
+        first_word = title.split(None, 1)[0].rstrip(".,;:").lower()
+        if not has_dot and num.count(".") == 1 and first_word in _PDF_QUANTITY_UNIT_WORDS:
+            return None
         return stripped
 
     return None
@@ -286,31 +362,113 @@ def _title_from_url(url: str) -> str:
 
 _URL_RE = re.compile(r"https?://[^\s<>\"')\]]+")
 _RESOURCE_DOC_KEYWORDS_RE = re.compile(
-    r"(?:^|[\s_\-/.,(])("
-    r"readme|read[\s_-]?me|dictionary|methodology|glossary|guide|manual|"
-    r"document(?:ation)?|docs?|codebook|spec(?:ification)?|schema|reference|"
-    r"by[\s_-]?law|ordinance|regulation|policy|standard|metadata|notes|"
-    r"instructions|overview|definitions?|legend|handbook|faq"
-    r")(?:$|[\s_\-/.,)])",
+    r"(?<![A-Za-z0-9])("
+    r"readme|read[\s_-]?me|dictionar(?:y|ies)|methodolog(?:y|ies)|glossar(?:y|ies)|"
+    r"guides?|manuals?|document(?:ation|s)?|docs?|codebooks?|spec(?:ification)?s?|"
+    r"schemas?|references?|by[\s_-]?laws?|ordinances?|regulations?|polic(?:y|ies)|"
+    r"standards?|metadata|notes|instructions?|overviews?|definitions?|legends?|"
+    r"handbooks?|faqs?"
+    r")(?![A-Za-z0-9])",
     flags=re.IGNORECASE,
 )
+
+_NON_PDF_EXTENSIONS = frozenset(
+    {
+        ".csv",
+        ".tsv",
+        ".xls",
+        ".xlsx",
+        ".xlsm",
+        ".zip",
+        ".tar",
+        ".gz",
+        ".tgz",
+        ".bz2",
+        ".7z",
+        ".rar",
+        ".json",
+        ".geojson",
+        ".xml",
+        ".gml",
+        ".kml",
+        ".kmz",
+        ".shp",
+        ".gpkg",
+        ".parquet",
+        ".html",
+        ".htm",
+        ".txt",
+        ".md",
+        ".doc",
+        ".docx",
+        ".ppt",
+        ".pptx",
+        ".odt",
+        ".ods",
+        ".rtf",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".gif",
+        ".webp",
+        ".svg",
+        ".tif",
+        ".tiff",
+        ".mp3",
+        ".mp4",
+        ".wav",
+    }
+)
+_NON_PDF_FORMATS = frozenset(ext.lstrip(".") for ext in _NON_PDF_EXTENSIONS)
+_PDF_MEDIA_TYPES = frozenset({"application/pdf", "application/x-pdf"})
+_GENERIC_BINARY_MEDIA_TYPES = frozenset({"application/octet-stream", "binary/octet-stream"})
 
 
 def _is_doc_pdf_resource(resource: dict) -> bool:
     """Return True when a CKAN resource looks like a documentation PDF (README/dictionary/etc.)."""
-    url = (resource.get("url") or "").strip()
+    raw_url = resource.get("url")
+    if not isinstance(raw_url, str):
+        return False
+    url = raw_url.strip()
     if not url:
         return False
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return False
-    fmt = (resource.get("format") or "").strip().lower()
-    is_pdf = fmt == "pdf" or parsed.path.lower().endswith(".pdf")
+
+    raw_fmt = resource.get("format")
+    fmt = raw_fmt.split(";", 1)[0].strip().lower() if isinstance(raw_fmt, str) else ""
+    fmt_clean = fmt.lstrip(".")
+    raw_mime = resource.get("mimetype")
+    mime = raw_mime.split(";", 1)[0].strip().lower() if isinstance(raw_mime, str) else ""
+
+    filename = unquote(parsed.path).rsplit("/", 1)[-1]
+    filename_lower = filename.lower()
+    ext = f".{filename_lower.rsplit('.', 1)[1]}" if "." in filename_lower else ""
+
+    if ext in _NON_PDF_EXTENSIONS:
+        return False
+    if mime and mime not in _PDF_MEDIA_TYPES and mime not in _GENERIC_BINARY_MEDIA_TYPES:
+        return False
+    if fmt_clean in _NON_PDF_FORMATS:
+        return False
+
+    is_pdf = (
+        fmt_clean == "pdf"
+        or fmt in _PDF_MEDIA_TYPES
+        or mime in _PDF_MEDIA_TYPES
+        or filename_lower.endswith(".pdf")
+    )
     if not is_pdf:
         return False
-    filename = parsed.path.rsplit("/", 1)[-1]
+
     haystack = " ".join(
-        str(part) for part in (resource.get("name"), resource.get("description"), filename) if part
+        part
+        for part in (resource.get("name"), resource.get("description"), filename)
+        if isinstance(part, str) and part.strip()
     )
     return bool(_RESOURCE_DOC_KEYWORDS_RE.search(haystack))
 
@@ -748,12 +906,18 @@ async def crawl(
 
             try:
                 if ctype == "pdf":
-                    page = Page(
-                        final_url,
-                        _title_from_url(final_url),
-                        await asyncio.to_thread(pdf_to_text, body),
-                        "pdf",
-                    )
+                    pdf_text = await asyncio.to_thread(pdf_to_text, body)
+                    if not pdf_text.strip():
+                        logger.warning("PDF %s contains no extractable text", final_url)
+                        skipped.append(
+                            SkippedUrl(
+                                url=final_url,
+                                stage="extract",
+                                reason="PDF contains no extractable text (empty or image-only)",
+                            )
+                        )
+                        continue
+                    page = Page(final_url, _title_from_url(final_url), pdf_text, "pdf")
                 else:
                     md = await asyncio.to_thread(html_to_markdown, body)
                     title = _first_heading(md) or _title_from_url(final_url)
@@ -951,17 +1115,18 @@ def split_sections(page: Page) -> list[Section]:
         sections.extend(_emit_sections(page.url, heading, body))
 
     for line in page.text.splitlines():
-        m = _HEADING_RE.match(line)
-        if m:
-            flush()
-            heading = _clean_heading(m.group(1))
-            buf = []
-            continue
         if page.content_type == "pdf":
             pdf_heading = _match_pdf_heading(line)
             if pdf_heading:
                 flush()
                 heading = pdf_heading
+                buf = []
+                continue
+        else:
+            m = _HEADING_RE.match(line)
+            if m:
+                flush()
+                heading = _clean_heading(m.group(1))
                 buf = []
                 continue
         buf.append(line)

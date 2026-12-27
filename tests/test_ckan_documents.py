@@ -1,10 +1,13 @@
 """Offline tests for document_scraper (crawler / extraction / ranking)."""
 
 import asyncio
+import io
 import socket
 
 import pytest
 from aioresponses import aioresponses
+from pypdf import PdfReader, PdfWriter
+from pypdf.errors import EmptyFileError, FileNotDecryptedError, PdfStreamError
 
 from ckan_mcp_server import documents as ds
 from ckan_mcp_server.documents import Page
@@ -128,6 +131,91 @@ def test_discover_doc_urls_includes_documentation_pdf_resources():
     assert ds.discover_doc_urls(pkg, include_resource_docs=False) == [
         "https://x.test/overview/",
         "https://x.test/docs/readme.pdf",
+    ]
+
+
+def test_discover_doc_urls_pdf_resource_edge_cases():
+    pkg = {
+        "resources": [
+            # Accepted: .pdf with query string, percent-encoded filename, colon/bracket punctuation,
+            # plural doc keywords, dotted/MIME formats, mimetype-only download URL, versioned URL.
+            {
+                "name": "Trips",
+                "format": "",
+                "url": "https://x.test/files/Data%20Dictionary.pdf?download=1&v=2",
+            },
+            {
+                "name": "Bylaw",
+                "format": "PDF",
+                "url": "https://x.test/files/Bylaw%20950.pdf",
+            },
+            {
+                "name": "Methodology: 2024 Survey",
+                "format": ".PDF",
+                "url": "https://x.test/download/42",
+            },
+            {
+                "name": "Traffic Regulations",
+                "format": "application/pdf",
+                "url": "https://x.test/download/43",
+            },
+            {
+                "name": "[README] Sensor Notes",
+                "format": "",
+                "mimetype": "application/pdf; charset=binary",
+                "url": "https://x.test/download/44",
+            },
+            {
+                "name": "Feed Specifications",
+                "format": "PDF",
+                "url": "https://x.test/files/feed_v1.2",
+            },
+            # Rejected: non-PDF extension/format/MIME conflicts, non-doc PDFs, substrings, bad URLs.
+            {
+                "name": "Readme Archive",
+                "format": "PDF",
+                "url": "https://x.test/files/readme_bundle.zip",
+            },
+            {
+                "name": "Readme Table",
+                "format": "PDF",
+                "mimetype": "text/csv",
+                "url": "https://x.test/download/45",
+            },
+            {
+                "name": "Readme Export",
+                "format": "CSV",
+                "url": "https://x.test/files/readme.pdf",
+            },
+            {
+                "name": "Undocumented Scans",
+                "format": "PDF",
+                "url": "https://x.test/scans/undocumented.pdf",
+            },
+            {
+                "name": "Annual Financial Report 2024",
+                "format": "PDF",
+                "url": "https://x.test/reports/financial_2024.pdf",
+            },
+            {
+                "name": "Broken Readme",
+                "format": "PDF",
+                "url": "https://[::bad/readme.pdf",
+            },
+            {
+                "name": "Bad Types",
+                "format": 123,
+                "url": 456,
+            },
+        ]
+    }
+    assert ds.discover_doc_urls(pkg) == [
+        "https://x.test/files/Data%20Dictionary.pdf?download=1&v=2",
+        "https://x.test/files/Bylaw%20950.pdf",
+        "https://x.test/download/42",
+        "https://x.test/download/43",
+        "https://x.test/download/44",
+        "https://x.test/files/feed_v1.2",
     ]
 
 
@@ -292,6 +380,128 @@ def test_split_sections_does_not_apply_pdf_heading_heuristic_to_html():
     page = Page("https://site.test/doc", "Overview", "950-16. Bicycle lanes.\nBody text.", "html")
     secs = ds.split_sections(page)
     assert [s.heading for s in secs] == ["Overview"]
+
+
+def test_split_sections_pdf_heading_edge_cases():
+    pdf_text = "\n".join(
+        [
+            "SECTION 12A - Exemptions",
+            "Division civil Services handles municipal intake.",
+            "DIVISION CIVIL SERVICES",
+            "SECTION ID NUMBER",
+            "Part ii - Lowercase Roman",
+            "ARTICLE iv",
+            "1.1 Purpose ................... iv",
+            "CHAPTER 12 ................... iii",
+            "SECTION 12 ................... 12-4",
+            "SECTION 12 ................... A-4",
+            "§ 950-16. Bicycle lanes \u2026\u2026\u2026 14",
+            "950-16 July 30, 2026.",
+            "§ 12-4 July 30, 2026",
+            "950-16 Page 12 of 40",
+            "2020-21 Annual Budget",
+            "2024-25 Fiscal Report",
+            "1-2 Days Processing Time",
+            "3.5 Million Trips",
+            "99.9 Percent Uptime",
+            "12.5 Kilometres of Track",
+            "# 104 Main Street",
+            "Exemptions apply to emergency maintenance vehicles.",
+            "1.1. Percent of Revenue",
+            "Municipal fees account for a small share of operating revenue.",
+            "2.3.1 Data Methodology",
+            "Counts are aggregated into fifteen-minute intervals.",
+        ]
+    )
+    page = Page("https://site.test/doc.pdf", "doc.pdf", pdf_text, "pdf")
+    secs = ds.split_sections(page)
+    assert [s.heading for s in secs] == [
+        "SECTION 12A - Exemptions",
+        "1.1. Percent of Revenue",
+        "2.3.1 Data Methodology",
+    ]
+    assert "# 104 Main Street" in secs[0].text
+    assert "Division civil Services" in secs[0].text
+
+
+async def test_pdf_extraction_and_crawl_handle_corrupt_empty_scanned_and_encrypted_pdfs(
+    monkeypatch,
+):
+    # Empty and truncated/corrupted PDFs fail cleanly.
+    with pytest.raises(EmptyFileError):
+        ds.pdf_to_text(b"")
+    with pytest.raises(PdfStreamError):
+        ds.pdf_to_text(b"%PDF-1.4\n1 0 obj<<>>")
+
+    # Zero-page and blank (scanned/image-only) valid PDFs yield empty text and no sections.
+    zero_buf = io.BytesIO()
+    PdfWriter().write(zero_buf)
+    zero_pdf = zero_buf.getvalue()
+    assert ds.pdf_to_text(zero_pdf) == ""
+
+    blank_writer = PdfWriter()
+    blank_writer.add_blank_page(width=200, height=200)
+    blank_buf = io.BytesIO()
+    blank_writer.write(blank_buf)
+    blank_pdf = blank_buf.getvalue()
+    assert ds.pdf_to_text(blank_pdf) == ""
+    assert ds.split_sections(Page("https://site.test/scan.pdf", "scan.pdf", "", "pdf")) == []
+
+    # User-password-encrypted PDF raises FileNotDecryptedError; owner-only restriction decrypts.
+    user_enc_writer = PdfWriter()
+    user_enc_writer.append(PdfReader(io.BytesIO(_make_pdf("Secret Bylaw"))))
+    user_enc_writer.encrypt(user_password="secret", owner_password="owner", algorithm="AES-256")
+    user_enc_buf = io.BytesIO()
+    user_enc_writer.write(user_enc_buf)
+    user_enc_pdf = user_enc_buf.getvalue()
+    with pytest.raises(FileNotDecryptedError):
+        ds.pdf_to_text(user_enc_pdf)
+
+    owner_enc_writer = PdfWriter()
+    owner_enc_writer.append(PdfReader(io.BytesIO(_make_pdf("CHAPTER 12\nPublic bylaw rules."))))
+    owner_enc_writer.encrypt(user_password="", owner_password="owner", algorithm="AES-256")
+    owner_enc_buf = io.BytesIO()
+    owner_enc_writer.write(owner_enc_buf)
+    owner_enc_pdf = owner_enc_buf.getvalue()
+    owner_text = ds.pdf_to_text(owner_enc_pdf)
+    assert "CHAPTER 12" in owner_text
+
+    # Crawl surfaces empty, corrupt, scanned/image-only, and password-protected PDFs in coverage.
+    urls = {
+        "empty": "https://site.test/a/empty.pdf",
+        "corrupt": "https://site.test/a/corrupt.pdf",
+        "scanned": "https://site.test/a/scanned.pdf",
+        "locked": "https://site.test/a/locked.pdf",
+        "owner_only": "https://site.test/a/owner_only.pdf",
+    }
+    with aioresponses() as m:
+        m.get(urls["empty"], body=b"", content_type="application/pdf")
+        m.get(urls["corrupt"], body=b"%PDF-1.4\n1 0 obj<<>>", content_type="application/pdf")
+        m.get(urls["scanned"], body=blank_pdf, content_type="application/pdf")
+        m.get(urls["locked"], body=user_enc_pdf, content_type="application/pdf")
+        m.get(urls["owner_only"], body=owner_enc_pdf, content_type="application/pdf")
+        result = await ds.crawl(list(urls.values()), obey_robots=False, delay=0)
+
+    assert [p.url for p in result.pages] == [urls["owner_only"]]
+    by_url = {s.url: s for s in result.skipped}
+    assert set(by_url) == {urls["empty"], urls["corrupt"], urls["scanned"], urls["locked"]}
+    assert all(s.stage == "extract" for s in by_url.values())
+    assert "no extractable text" in by_url[urls["scanned"]].reason
+
+    # If every page's extract_text() raises, pdf_to_text propagates the failure instead of "".
+    class _BrokenPage:
+        def extract_text(self):
+            raise RuntimeError("corrupt content stream")
+
+    class _BrokenReader:
+        pages = [_BrokenPage(), _BrokenPage()]
+
+        def __init__(self, _stream):
+            pass
+
+    monkeypatch.setattr(ds, "PdfReader", _BrokenReader)
+    with pytest.raises(RuntimeError, match="corrupt content stream"):
+        ds.pdf_to_text(b"%PDF-1.4 fake")
 
 
 def test_split_sections_chunks_long_bodies():
