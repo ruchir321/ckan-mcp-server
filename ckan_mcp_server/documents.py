@@ -11,6 +11,7 @@ store. An in-process TTL cache avoids re-crawling within a session.
 """
 
 import asyncio
+import hashlib
 import io
 import ipaddress
 import logging
@@ -23,7 +24,7 @@ import time
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import unquote_plus, urljoin, urlparse, urlunparse
 from urllib.robotparser import RobotFileParser
 
 import aiohttp
@@ -229,22 +230,96 @@ def discover_doc_urls(package: dict) -> list[str]:
     return ordered
 
 
+_TRACKING_PARAMS = frozenset(
+    {
+        "fbclid",
+        "gclid",
+        "dclid",
+        "gbraid",
+        "wbraid",
+        "msclkid",
+        "mc_cid",
+        "mc_eid",
+        "_ga",
+        "_gl",
+    }
+)
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _is_tracking_param(name: str) -> bool:
+    low = name.lower()
+    return low.startswith(("wt.", "utm_")) or low in _TRACKING_PARAMS
+
+
+def _normalize_netloc(parsed: Any) -> str:
+    """Lowercase hostname and strip default or empty ports while keeping IPv6/userinfo intact."""
+    if not parsed.netloc:
+        return ""
+    userinfo, sep, hostport = parsed.netloc.rpartition("@")
+    try:
+        port = parsed.port
+    except ValueError:
+        return f"{userinfo}{sep}{hostport.lower()}" if sep else hostport.lower()
+
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return parsed.netloc.lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    default_port = _DEFAULT_PORTS.get(parsed.scheme)
+    normalized = f"{host}:{port}" if port is not None and port != default_port else host
+    return f"{userinfo}{sep}{normalized}" if sep else normalized
+
+
+def _strip_tracking_query(query: str) -> str:
+    """Drop tracking query parameters without re-encoding preserved query segments."""
+    kept: list[str] = []
+    for part in query.split("&"):
+        if not part:
+            continue
+        raw_key = part.split("=", 1)[0]
+        if not _is_tracking_param(unquote_plus(raw_key)):
+            kept.append(part)
+    return "&".join(kept)
+
+
 def canonicalize(url: str) -> str:
-    """Normalize a URL for dedup: lowercase host, drop fragment."""
-    p = urlparse(url)
-    return urlunparse(p._replace(netloc=p.netloc.lower(), fragment=""))
+    """Normalize a URL for dedup: host, default ports, root slash, fragment, tracking params."""
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return url
+    netloc = _normalize_netloc(p)
+    path = p.path or ("/" if p.scheme in ("http", "https") and netloc else "")
+    query = _strip_tracking_query(p.query) if p.query else ""
+    return urlunparse(p._replace(netloc=netloc, path=path, query=query, fragment=""))
+
+
+def _text_hash(text: str) -> str:
+    """Return a SHA-256 hex digest of whitespace- and case-normalized text for deduplication."""
+    normalized = " ".join(text.split()).casefold()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
 def _scope_prefix(seed: str) -> tuple[str, str]:
     """Return (host, path-prefix-directory) used to keep the crawl on-topic."""
-    p = urlparse(seed)
+    try:
+        p = urlparse(seed)
+    except ValueError:
+        return "", ""
+    host = _normalize_netloc(p)
     path = p.path if p.path.endswith("/") else p.path.rsplit("/", 1)[0] + "/"
-    return p.netloc.lower(), path
+    return host, path
 
 
 def _in_any_scope(url: str, prefixes: list[tuple[str, str]]) -> bool:
-    p = urlparse(url)
-    host, path = p.netloc.lower(), p.path or "/"
+    try:
+        p = urlparse(url)
+    except ValueError:
+        return False
+    host = _normalize_netloc(p)
+    path = p.path or ("/" if p.scheme in ("http", "https") and host else "")
     return any(host == h and path.startswith(prefix) for h, prefix in prefixes)
 
 
@@ -464,7 +539,17 @@ async def crawl(
 ) -> CrawlResult:
     """Breadth-first crawl scoped to each seed's host + path prefix."""
     _validate_crawl_bounds(max_pages, max_depth)
-    prefixes = [_scope_prefix(s) for s in seed_urls]
+    prefixes: list[tuple[str, str]] = []
+    queue: deque = deque()
+    seen: set[str] = set()
+    for raw_seed in seed_urls:
+        c = canonicalize(raw_seed)
+        prefix = _scope_prefix(c)
+        if prefix[0] and prefix not in prefixes:
+            prefixes.append(prefix)
+        if c not in seen:
+            seen.add(c)
+            queue.append((c, 0))
     own_session = session is None
     if own_session:
         session = create_safe_session()
@@ -472,9 +557,8 @@ async def crawl(
     pages: list[Page] = []
     skipped: list[SkippedUrl] = []
     robots_cache: dict = {}
-    queue: deque = deque((canonicalize(u), 0) for u in seed_urls)
-    seen = {url for url, _ in queue}
     fetched: set[str] = set()
+    seen_hashes: set[str] = set()
 
     try:
         while queue and len(pages) < max_pages:
@@ -569,6 +653,12 @@ async def crawl(
                 logger.warning("Failed to extract %s: %s", final_url, e)
                 skipped.append(SkippedUrl(url=final_url, stage="extract", reason=_short_reason(e)))
                 continue
+            if page.text.strip():
+                digest = _text_hash(page.text)
+                if digest in seen_hashes:
+                    logger.info("Skipping duplicate content at %s", final_url)
+                    continue
+                seen_hashes.add(digest)
             pages.append(page)
             if page.content_type == "html" and depth < max_depth:
                 for link in extract_links(body, final_url):
@@ -598,7 +688,7 @@ async def gather_dataset_pages(
     A cached crawl serves any request for the same or fewer pages, and only one
     crawl per key runs at a time."""
     _validate_crawl_bounds(max_pages, max_depth)
-    key = (tuple(sorted(canonicalize(u) for u in seed_urls)), max_depth)
+    key = (tuple(sorted({canonicalize(u) for u in seed_urls})), max_depth)
     lock = _CACHE_LOCKS.setdefault(key, asyncio.Lock())
     async with lock:
         cached = _CACHE.get(key)
@@ -786,9 +876,16 @@ def rank_sections(pages: list[Page], query: str, k: int = 5) -> list[Section]:
     q_tokens = _tokenize(query)
     if k <= 0 or not q_tokens:
         return []
-    sections: list[Section] = []
+    q_set = set(q_tokens)
+    by_body: dict[str, tuple[int, Section]] = {}
     for pg in pages:
-        sections.extend(split_sections(pg))
+        for sec in split_sections(pg):
+            digest = _text_hash(sec.text)
+            heading_hits = len(set(_tokenize(sec.heading)) & q_set)
+            prev = by_body.get(digest)
+            if prev is None or heading_hits > prev[0]:
+                by_body[digest] = (heading_hits, sec)
+    sections = [sec for _, sec in by_body.values()]
     if not sections:
         return []
 
@@ -804,7 +901,6 @@ def rank_sections(pages: list[Page], query: str, k: int = 5) -> list[Section]:
     # which would wrongly drop everything for a single short page. Fall back to a
     # plain query-term overlap count so small per-dataset corpora still retrieve.
     if not scores or max(scores) <= 0:
-        q_set = set(q_tokens)
         scores = [sum(1 for tok in doc if tok in q_set) for doc in corpus]
 
     ranked = sorted(zip(scores, sections, strict=True), key=lambda t: t[0], reverse=True)

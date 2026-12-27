@@ -507,6 +507,243 @@ async def test_crawl_reports_coverage_for_101_page_pdf_http_errors_robots_and_ss
     assert "404" in by_url["https://site.test/a/missing"]["reason"]
 
 
+def test_canonicalize_strips_tracking_params_and_preserves_functional_ones():
+    assert (
+        ds.canonicalize("https://Example.Test/str/?WT.rd_id=123&utm_source=portal#top")
+        == "https://example.test/str/"
+    )
+    assert (
+        ds.canonicalize(
+            "https://example.test/doc?page=2&utm_medium=email&fbclid=abc&gclid=xyz&lang=en"
+        )
+        == "https://example.test/doc?page=2&lang=en"
+    )
+    assert ds.canonicalize("https://example.test/doc?wt.mc_id=9") == "https://example.test/doc"
+
+
+def test_canonicalize_normalizes_ports_root_path_and_preserves_query_encoding():
+    # Default ports, empty port, IPv6 host, scheme case, and root empty path.
+    assert ds.canonicalize("HTTPS://Example.Test:443/Path/Doc") == "https://example.test/Path/Doc"
+    assert ds.canonicalize("HTTP://Example.Test:80/Path/Doc") == "http://example.test/Path/Doc"
+    assert ds.canonicalize("https://example.test:/Path/Doc") == "https://example.test/Path/Doc"
+    assert ds.canonicalize("https://[2001:DB8::1]:443/doc") == "https://[2001:db8::1]/doc"
+    assert ds.canonicalize("https://[2001:DB8::1]:8443/doc") == "https://[2001:db8::1]:8443/doc"
+    assert ds.canonicalize("https://example.test:80/doc") == "https://example.test:80/doc"
+    assert ds.canonicalize("http://example.test:443/doc") == "http://example.test:443/doc"
+    assert ds.canonicalize("https://example.test:0/doc") == "https://example.test:0/doc"
+    assert ds.canonicalize("https://example.test") == "https://example.test/"
+    assert ds.canonicalize("https://example.test?utm_source=1#top") == "https://example.test/"
+    # Non-root trailing slashes remain distinct.
+    assert ds.canonicalize("https://example.test/docs") == "https://example.test/docs"
+    assert ds.canonicalize("https://example.test/docs/") == "https://example.test/docs/"
+
+    # Preserve bare flags, percent-encoding, signed values, duplicates, and malformed escapes.
+    assert (
+        ds.canonicalize("https://example.test/doc?download&utm_source=1")
+        == "https://example.test/doc?download"
+    )
+    assert (
+        ds.canonicalize("https://example.test/doc?name=hello%20world&sig=a%2fb%2b1%3d&utm_medium=x")
+        == "https://example.test/doc?name=hello%20world&sig=a%2fb%2b1%3d"
+    )
+    assert (
+        ds.canonicalize("https://example.test/doc?a=%ZZ&b=1=2&&tag=1&tag=2&empty=&")
+        == "https://example.test/doc?a=%ZZ&b=1=2&tag=1&tag=2&empty="
+    )
+
+    # Strips percent-encoded and common ad/analytics tracking params, keeping functional lookalikes.
+    assert (
+        ds.canonicalize(
+            "https://example.test/doc?utm%5Fsource=1&msclkid=2&mc_cid=3&mc_eid=4"
+            "&dclid=5&gbraid=6&wbraid=7&_ga=8&_gl=9&wt=5&wt_kg=10&utm=17&ref=main&source=portal"
+        )
+        == "https://example.test/doc?wt=5&wt_kg=10&utm=17&ref=main&source=portal"
+    )
+
+    # Malformed URLs never crash canonicalize().
+    assert ds.canonicalize("https://[::bad/doc") == "https://[::bad/doc"
+    assert ds.canonicalize("https://Example.Test:badport/doc") == "https://example.test:badport/doc"
+
+
+async def test_crawl_handles_malformed_seed_default_port_and_root_slash_dedup():
+    with aioresponses() as m:
+        m.get(
+            "https://site.test/",
+            body='<h1>Root</h1><a href="/">self</a><a href="https://site.test:443/sub">sub</a>',
+            content_type="text/html",
+        )
+        m.get("https://site.test/sub", body="<p>Subpage body</p>", content_type="text/html")
+        result = await ds.crawl(
+            [
+                "https://site.test",
+                "https://site.test:443/?msclkid=abc",
+                "https://[::bad/doc",
+            ],
+            obey_robots=False,
+            delay=0,
+            max_depth=2,
+        )
+
+    assert [p.url for p in result.pages] == ["https://site.test/", "https://site.test/sub"]
+    assert [(s.url, s.stage) for s in result.skipped] == [("https://[::bad/doc", "ssrf")]
+    assert result.unvisited == 0
+
+
+async def test_crawl_skips_queued_seed_already_fetched_via_redirect_and_tracks_unvisited():
+    seed_a = "https://site.test/docs/old"
+    seed_b = "https://site.test/docs/new"
+    with aioresponses() as m:
+        m.get(seed_a, status=302, headers={"Location": seed_b})
+        # repeat=False: a second fetch of seed_b from the queue would fail the test.
+        m.get(seed_b, body="<h1>Moved</h1><p>Content</p>", content_type="text/html")
+        result = await ds.crawl([seed_a, seed_b], obey_robots=False, delay=0, max_pages=1)
+
+    assert [p.url for p in result.pages] == [seed_b]
+    assert result.skipped == []
+    assert result.unvisited == 0
+
+
+async def test_crawl_dedups_case_variant_preserves_empty_pages_and_accounts_max_pages():
+    a = "https://site.test/docs/a"
+    b = "https://site.test/docs/b"
+    c = "https://site.test/docs/c"
+    missing = "https://site.test/docs/missing"
+    empty1 = "https://site.test/docs/empty1"
+    empty2 = "https://site.test/docs/empty2"
+    with aioresponses() as m:
+        m.get(a, body="<h1>RULES</h1><p>Operators must register.</p>", content_type="text/html")
+        m.get(b, body="<h1>Rules</h1><p>operators   MUST\nregister.</p>", content_type="text/html")
+        m.get(missing, status=500)
+        m.get(c, body="<h1>Fees</h1><p>Annual fee is $50.</p>", content_type="text/html")
+        result = await ds.crawl([a, b, missing, c], obey_robots=False, delay=0, max_pages=2)
+
+    assert [p.url for p in result.pages] == [a, c]
+    assert [(s.url, s.stage) for s in result.skipped] == [(missing, "fetch")]
+    assert result.unvisited == 0
+    assert result.coverage_summary()["fetched"] == 2
+
+    # Separate whitespace-only pages are not collapsed against each other as duplicate prose.
+    with aioresponses() as m:
+        m.get(empty1, body="<nav>only nav</nav>", content_type="text/html")
+        m.get(empty2, body="<footer>only footer</footer>", content_type="text/html")
+        empty_res = await ds.crawl([empty1, empty2], obey_robots=False, delay=0)
+    assert [p.url for p in empty_res.pages] == [empty1, empty2]
+
+
+def test_rank_sections_preserves_distinct_heading_with_shared_body_and_dedups_case_variants():
+    pages = [
+        Page(
+            "https://site.test/bylaw",
+            "Bylaw",
+            (
+                "# Section 1. General Rules\nSee Schedule A.\n"
+                "# Section 2. Bicycle Lanes\nSee Schedule A.\n"
+                "# Section 3. Noise\nQuiet hours start at 11 pm.\n"
+                "# Section 4. Noise Mirror\nQUIET HOURS   START AT 11 PM.\n"
+            ),
+            "html",
+        )
+    ]
+    bike_hits = ds.rank_sections(pages, "bicycle lanes", k=3)
+    assert [h.heading for h in bike_hits] == ["Section 2. Bicycle Lanes"]
+
+    noise_hits = ds.rank_sections(pages, "quiet hours", k=3)
+    assert len(noise_hits) == 1
+
+
+async def test_gather_cache_key_dedups_default_port_root_slash_and_tracking_seeds(monkeypatch):
+    calls = []
+    pages = [Page("https://site.test/", "Home", "content", "html")]
+    monkeypatch.setattr(ds, "crawl", _counting_crawl(calls, pages))
+    await ds.gather_dataset_pages(["https://site.test:443", "https://site.test/?msclkid=1"])
+    await ds.gather_dataset_pages(["https://site.test/"])
+    assert calls == [10]
+
+
+async def test_crawl_dedups_tracking_param_urls_and_yields_five_unique_bm25_slots():
+    base = "https://site.test/short-term-rentals/"
+    tracked = f"{base}?WT.rd_id=short-term-rentals"
+    html = (
+        "<h1>Short-Term Rentals</h1>"
+        f'<a href="{tracked}">mirror</a>'
+        "<h2>Registration Rules</h2>"
+        "<p>Operators must hold a valid registration number to revoke or renew.</p>"
+        "<h2>Grounds to Revoke</h2>"
+        "<p>Revocation of registrations occurs for false statements or bylaw offences.</p>"
+        "<h2>Hearing Process</h2>"
+        "<p>Notice of intent to revoke a registration grants a tribunal hearing.</p>"
+        "<h2>Reapplication Wait</h2>"
+        "<p>After revocation of a registration, waiting periods apply before reapplying.</p>"
+        "<h2>Enforcement Audits</h2>"
+        "<p>Inspectors verify registration compliance and grounds to revoke listings.</p>"
+    )
+    with aioresponses() as m:
+        # Register only once (repeat=False): a second fetch would fail the test.
+        m.get(base, body=html, content_type="text/html")
+        result = await ds.crawl([base, tracked], obey_robots=False, delay=0, max_depth=2)
+
+    assert len(result.pages) == 1
+    assert result.pages[0].url == base
+    assert result.skipped == []
+    hits = ds.rank_sections(result.pages, "revocation of registrations grounds to revoke", k=5)
+    assert len(hits) == 5
+    assert len({ds._text_hash(h.text) for h in hits}) == 5
+
+
+async def test_crawl_dedups_duplicate_failing_seeds_into_single_skip():
+    base = "https://site.test/docs/missing"
+    tracked = f"{base}?WT.rd_id=dup&utm_source=portal"
+    with aioresponses() as m:
+        m.get(base, status=404)
+        result = await ds.crawl([base, tracked], obey_robots=False, delay=0)
+    assert result.pages == []
+    assert len(result.skipped) == 1
+    assert result.skipped[0].url == base
+    assert result.skipped[0].stage == "fetch"
+
+
+async def test_crawl_dedups_identical_content_across_distinct_urls():
+    a = "https://site.test/docs/a"
+    b = "https://site.test/docs/b"
+    with aioresponses() as m:
+        m.get(a, body="<h1>Rules</h1><p>Operators   must register.</p>", content_type="text/html")
+        m.get(b, body="<h1>Rules</h1><p>Operators must\nregister.</p>", content_type="text/html")
+        result = await ds.crawl([a, b], obey_robots=False, delay=0)
+    assert [p.url for p in result.pages] == [a]
+    assert result.skipped == []
+
+
+def test_rank_sections_dedups_identical_passages_by_normalized_hash():
+    dup_body = "Revocation of registrations applies when grounds to revoke are established."
+    pages = [
+        Page(
+            "https://site.test/p1",
+            "STR",
+            (
+                f"# Section 1\n{dup_body}\n"
+                "# Section 2\nRevocation notice must be served in writing.\n"
+                "# Section 3\nGrounds to revoke include repeated noise complaints.\n"
+                "# Section 4\nRegistrations may be suspended pending revocation review.\n"
+                "# Section 5\nAppeal of revocation is heard by the licensing tribunal.\n"
+            ),
+            "html",
+        ),
+        Page(
+            "https://site.test/p2",
+            "STR Mirror",
+            (
+                "# Mirror 1\n"
+                "Revocation   of registrations\n"
+                "applies when grounds to revoke are established.\n"
+            ),
+            "html",
+        ),
+    ]
+    hits = ds.rank_sections(pages, "revocation registrations grounds revoke", k=5)
+    assert len(hits) == 5
+    assert len({ds._text_hash(h.text) for h in hits}) == 5
+
+
 def test_discover_doc_urls_finds_bare_urls_and_strips_punctuation():
     pkg = {"notes": "Details at https://x.test/a/info. See also (https://x.test/b)."}
     assert ds.discover_doc_urls(pkg) == ["https://x.test/a/info", "https://x.test/b"]
