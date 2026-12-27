@@ -174,7 +174,12 @@ def extract_links(html: str, base_url: str) -> list[str]:
         href = a["href"].strip()
         if not href or href.startswith(("mailto:", "javascript:", "tel:", "#")):
             continue
-        links.append(urljoin(base_url, href))
+        try:
+            joined = urljoin(base_url, href)
+            urlparse(joined)
+        except ValueError:
+            continue
+        links.append(joined)
     return links
 
 
@@ -239,7 +244,7 @@ def _scope_prefix(seed: str) -> tuple[str, str]:
 
 def _in_any_scope(url: str, prefixes: list[tuple[str, str]]) -> bool:
     p = urlparse(url)
-    host, path = p.netloc.lower(), p.path
+    host, path = p.netloc.lower(), p.path or "/"
     return any(host == h and path.startswith(prefix) for h, prefix in prefixes)
 
 
@@ -361,9 +366,10 @@ async def _read_limited(response: aiohttp.ClientResponse, max_bytes: int) -> byt
 async def _request_with_redirects(
     session: aiohttp.ClientSession,
     url: str,
-    max_bytes: int = MAX_DOWNLOAD_BYTES,
+    max_bytes: int | None = None,
 ) -> tuple[str, str, bytes]:
     """GET a public URL, revalidating every redirect target before following it."""
+    byte_limit = MAX_DOWNLOAD_BYTES if max_bytes is None else max_bytes
     current = canonicalize(url)
     for redirect_count in range(MAX_REDIRECTS + 1):
         if not await asyncio.to_thread(is_safe_url, current):
@@ -374,18 +380,23 @@ async def _request_with_redirects(
             allow_redirects=False,
         ) as response:
             if response.status in {301, 302, 303, 307, 308}:
-                location = response.headers.get("Location")
+                location = (response.headers.get("Location") or "").strip()
                 if not location:
-                    response.raise_for_status()
+                    raise aiohttp.ClientResponseError(
+                        response.request_info,
+                        response.history,
+                        status=response.status,
+                        message="redirect missing Location header",
+                    )
                 if redirect_count == MAX_REDIRECTS:
-                    raise DocumentSecurityError("document redirect limit exceeded")
+                    raise DocumentLimitError("document redirect limit exceeded")
                 current = canonicalize(urljoin(current, location))
                 continue
             response.raise_for_status()
             _document_kind(current, response.headers.get("Content-Type", ""))
-            body = await _read_limited(response, max_bytes)
+            body = await _read_limited(response, byte_limit)
             return current, response.headers.get("Content-Type", "").lower(), body
-    raise DocumentSecurityError("document redirect limit exceeded")
+    raise DocumentLimitError("document redirect limit exceeded")
 
 
 # --- Crawler ---
@@ -428,6 +439,21 @@ async def fetch_document(session: aiohttp.ClientSession, url: str) -> tuple[str,
     return final_url, "html", body.decode("utf-8", errors="replace")
 
 
+def _validate_crawl_bounds(max_pages: int, max_depth: int) -> None:
+    if (
+        isinstance(max_pages, bool)
+        or not isinstance(max_pages, int)
+        or not 1 <= max_pages <= MAX_CRAWL_PAGES
+    ):
+        raise DocumentLimitError(f"max_pages must be between 1 and {MAX_CRAWL_PAGES}")
+    if (
+        isinstance(max_depth, bool)
+        or not isinstance(max_depth, int)
+        or not 0 <= max_depth <= MAX_CRAWL_DEPTH
+    ):
+        raise DocumentLimitError(f"max_depth must be between 0 and {MAX_CRAWL_DEPTH}")
+
+
 async def crawl(
     seed_urls: list[str],
     max_pages: int = DEFAULT_MAX_PAGES,
@@ -437,10 +463,7 @@ async def crawl(
     delay: float = DEFAULT_DELAY,
 ) -> CrawlResult:
     """Breadth-first crawl scoped to each seed's host + path prefix."""
-    if not 1 <= max_pages <= MAX_CRAWL_PAGES:
-        raise DocumentLimitError(f"max_pages must be between 1 and {MAX_CRAWL_PAGES}")
-    if not 0 <= max_depth <= MAX_CRAWL_DEPTH:
-        raise DocumentLimitError(f"max_depth must be between 0 and {MAX_CRAWL_DEPTH}")
+    _validate_crawl_bounds(max_pages, max_depth)
     prefixes = [_scope_prefix(s) for s in seed_urls]
     own_session = session is None
     if own_session:
@@ -456,6 +479,8 @@ async def crawl(
     try:
         while queue and len(pages) < max_pages:
             url, depth = queue.popleft()
+            if url in fetched:
+                continue
             if not await asyncio.to_thread(is_safe_url, url):
                 logger.warning("SSRF guard: skipping non-public URL %s", url)
                 skipped.append(
@@ -468,6 +493,7 @@ async def crawl(
                 continue
             if obey_robots and not await _allowed(session, url, robots_cache):
                 logger.info("robots.txt disallows %s", url)
+                fetched.add(url)
                 skipped.append(
                     SkippedUrl(url=url, stage="robots", reason="disallowed by robots.txt")
                 )
@@ -494,11 +520,7 @@ async def crawl(
 
             final_url = canonicalize(final_url)
             if final_url != url:
-                if depth == 0:
-                    prefix = _scope_prefix(final_url)
-                    if prefix not in prefixes:
-                        prefixes.append(prefix)
-                elif not _in_any_scope(final_url, prefixes):
+                if depth > 0 and not _in_any_scope(final_url, prefixes):
                     logger.info("Dropping %s: redirected out of scope to %s", url, final_url)
                     skipped.append(
                         SkippedUrl(
@@ -508,12 +530,20 @@ async def crawl(
                         )
                     )
                     continue
+                if final_url in fetched:
+                    continue
                 if obey_robots and not await _allowed(session, final_url, robots_cache):
                     logger.info("robots.txt disallows %s", final_url)
+                    fetched.add(final_url)
+                    seen.add(final_url)
                     skipped.append(
                         SkippedUrl(url=final_url, stage="robots", reason="disallowed by robots.txt")
                     )
                     continue
+                if depth == 0:
+                    prefix = _scope_prefix(final_url)
+                    if prefix not in prefixes:
+                        prefixes.append(prefix)
             if final_url in fetched:
                 continue
             fetched.add(final_url)
@@ -553,7 +583,8 @@ async def crawl(
         if own_session:
             await session.close()
 
-    return CrawlResult(pages=pages, skipped=skipped, unvisited=len(queue))
+    unvisited = sum(1 for queued_url, _ in queue if queued_url not in fetched)
+    return CrawlResult(pages=pages, skipped=skipped, unvisited=unvisited)
 
 
 async def gather_dataset_pages(
@@ -566,10 +597,7 @@ async def gather_dataset_pages(
 
     A cached crawl serves any request for the same or fewer pages, and only one
     crawl per key runs at a time."""
-    if not 1 <= max_pages <= MAX_CRAWL_PAGES:
-        raise DocumentLimitError(f"max_pages must be between 1 and {MAX_CRAWL_PAGES}")
-    if not 0 <= max_depth <= MAX_CRAWL_DEPTH:
-        raise DocumentLimitError(f"max_depth must be between 0 and {MAX_CRAWL_DEPTH}")
+    _validate_crawl_bounds(max_pages, max_depth)
     key = (tuple(sorted(canonicalize(u) for u in seed_urls)), max_depth)
     lock = _CACHE_LOCKS.setdefault(key, asyncio.Lock())
     async with lock:
@@ -591,7 +619,11 @@ async def gather_dataset_pages(
             del _CACHE[k]
         while len(_CACHE) > MAX_CACHE_ENTRIES:
             del _CACHE[min(_CACHE, key=lambda k: _CACHE[k][0])]
-        return result
+        return CrawlResult(
+            pages=list(result.pages),
+            skipped=list(result.skipped),
+            unvisited=result.unvisited,
+        )
 
 
 # --- Tier 1 retrieval ---

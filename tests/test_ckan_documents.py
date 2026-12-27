@@ -536,3 +536,181 @@ async def test_gather_evicts_beyond_max_entries(monkeypatch):
     for name in ("a", "b", "c"):
         await ds.gather_dataset_pages([f"https://site.test/{name}/"])
     assert len(ds._CACHE) == 2
+
+
+async def test_crawl_redirect_missing_location_reports_fetch_once():
+    url = "https://site.test/a/noloc"
+    with aioresponses() as m:
+        m.get(url, status=302)
+        result = await ds.crawl([url], obey_robots=False, delay=0)
+    assert result.pages == []
+    assert len(result.skipped) == 1
+    assert result.skipped[0].url == url
+    assert result.skipped[0].stage == "fetch"
+    assert "302" in result.skipped[0].reason
+    assert "Location" in result.skipped[0].reason
+
+
+async def test_crawl_redirect_limit_reports_limit_stage():
+    with aioresponses() as m:
+        for i in range(ds.MAX_REDIRECTS + 1):
+            m.get(
+                f"https://site.test/a/r{i}",
+                status=302,
+                headers={"Location": f"https://site.test/a/r{i + 1}"},
+            )
+        result = await ds.crawl(["https://site.test/a/r0"], obey_robots=False, delay=0)
+    assert result.pages == []
+    assert len(result.skipped) == 1
+    assert result.skipped[0].url == "https://site.test/a/r0"
+    assert result.skipped[0].stage == "limit"
+    assert "redirect limit" in result.skipped[0].reason
+
+
+async def test_crawl_redirect_to_queued_url_skips_refetch_and_unvisited_overcount():
+    old_url = "https://site.test/a/old"
+    new_url = "https://site.test/a/new"
+    # Stopping at max_pages=1 after old -> new must not count queued new_url as unvisited.
+    with aioresponses() as m:
+        m.get(old_url, status=301, headers={"Location": new_url})
+        m.get(new_url, body="<h1>New</h1><p>content</p>", content_type="text/html")
+        stopped = await ds.crawl([old_url, new_url], obey_robots=False, delay=0, max_pages=1)
+    assert [p.url for p in stopped.pages] == [new_url]
+    assert stopped.skipped == []
+    assert stopped.unvisited == 0
+
+    # Continuing past page 1 must not re-fetch new_url (only one GET mock is registered).
+    with aioresponses() as m:
+        m.get(old_url, status=301, headers={"Location": new_url})
+        m.get(new_url, body="<h1>New</h1><p>content</p>", content_type="text/html")
+        full = await ds.crawl([old_url, new_url], obey_robots=False, delay=0, max_pages=5)
+    assert [p.url for p in full.pages] == [new_url]
+    assert full.skipped == []
+    assert full.unvisited == 0
+
+
+async def test_crawl_robots_disallowed_seed_redirect_does_not_expand_scope_or_duplicate_skips():
+    seed_a = "https://site.test/old/start"
+    disallowed = "https://other.test/private/index"
+    seed_b = "https://site.test/old/other"
+    other_child = "https://other.test/private/allowed"
+    with aioresponses() as m:
+        m.get("https://site.test/robots.txt", status=404)
+        m.get(
+            "https://other.test/robots.txt",
+            status=200,
+            body="User-agent: *\nDisallow: /private/index",
+        )
+        m.get(seed_a, status=301, headers={"Location": disallowed})
+        m.get(disallowed, body="<p>blocked</p>", content_type="text/html")
+        m.get(
+            seed_b,
+            body=f'<h1>Other</h1><a href="{other_child}">c</a>',
+            content_type="text/html",
+        )
+        m.get(other_child, body="<p>should stay out of scope</p>", content_type="text/html")
+        result = await ds.crawl(
+            [seed_a, seed_b], obey_robots=True, delay=0, max_pages=10, max_depth=2
+        )
+    assert [p.url for p in result.pages] == [seed_b]
+    assert [(s.url, s.stage) for s in result.skipped] == [(disallowed, "robots")]
+    assert result.unvisited == 0
+
+    # If the disallowed redirect target is also queued, it is recorded once and not unvisited.
+    with aioresponses() as m:
+        m.get("https://site.test/robots.txt", status=404)
+        m.get(
+            "https://other.test/robots.txt",
+            status=200,
+            body="User-agent: *\nDisallow: /private/index",
+        )
+        m.get(seed_a, status=301, headers={"Location": disallowed})
+        m.get(disallowed, body="<p>blocked</p>", content_type="text/html")
+        m.get(seed_b, body="<h1>Ok</h1>", content_type="text/html")
+        deduped = await ds.crawl(
+            [seed_a, seed_b, disallowed], obey_robots=True, delay=0, max_pages=1, max_depth=0
+        )
+    assert [p.url for p in deduped.pages] == [seed_b]
+    assert [(s.url, s.stage) for s in deduped.skipped] == [(disallowed, "robots")]
+    assert deduped.unvisited == 0
+
+
+async def test_crawl_ignores_malformed_href_without_aborting():
+    seed = "https://site.test/a/"
+    child = "https://site.test/a/good"
+    html = '<h1>Index</h1><a href="http://[invalid">broken</a><a href="/a/good">good</a>'
+    with aioresponses() as m:
+        m.get(seed, body=html, content_type="text/html")
+        m.get(child, body="<p>ok</p>", content_type="text/html")
+        result = await ds.crawl([seed], obey_robots=False, delay=0, max_depth=2)
+    assert [p.url for p in result.pages] == [seed, child]
+    assert result.skipped == []
+
+
+async def test_crawl_and_gather_reject_bool_and_float_bounds(monkeypatch):
+    pages = [Page("https://site.test/a/0", "0", "t", "html")]
+    monkeypatch.setattr(ds, "crawl", _counting_crawl([], pages))
+    await ds.gather_dataset_pages(["https://site.test/a/"], max_pages=5)
+
+    for bad_pages in (True, False, 2.5):
+        with pytest.raises(ds.DocumentLimitError, match="max_pages"):
+            await ds.gather_dataset_pages(["https://site.test/a/"], max_pages=bad_pages)
+    for bad_depth in (True, False, 1.5):
+        with pytest.raises(ds.DocumentLimitError, match="max_depth"):
+            await ds.gather_dataset_pages(["https://site.test/a/"], max_depth=bad_depth)
+
+    monkeypatch.undo()
+    for bad_pages in (True, False, 2.5):
+        with pytest.raises(ds.DocumentLimitError, match="max_pages"):
+            await ds.crawl(["https://site.test/a/"], max_pages=bad_pages)
+    for bad_depth in (True, False, 1.5):
+        with pytest.raises(ds.DocumentLimitError, match="max_depth"):
+            await ds.crawl(["https://site.test/a/"], max_depth=bad_depth)
+
+
+async def test_gather_cache_miss_returns_defensive_copy(monkeypatch):
+    pages = [Page("https://site.test/a/0", "0", "t", "html")]
+    skipped = [ds.SkippedUrl("https://site.test/a/404", "fetch", "HTTP 404")]
+    monkeypatch.setattr(ds, "crawl", _counting_crawl([], pages, skipped=skipped))
+    first = await ds.gather_dataset_pages(["https://site.test/a/"], max_pages=5)
+    first.pages.clear()
+    first.skipped.clear()
+    second = await ds.gather_dataset_pages(["https://site.test/a/"], max_pages=5)
+    assert len(second.pages) == 1
+    assert second.skipped == skipped
+
+
+def test_in_any_scope_accepts_root_url_without_trailing_slash():
+    prefixes = [ds._scope_prefix("https://site.test")]
+    assert ds._in_any_scope("https://site.test", prefixes)
+    assert ds._in_any_scope("https://site.test?page=2", prefixes)
+    assert not ds._in_any_scope("https://site.test", [("site.test", "/sub/")])
+
+
+async def test_crawl_max_depth_zero_and_download_limit_coverage(monkeypatch):
+    monkeypatch.setattr(ds, "MAX_DOWNLOAD_BYTES", 50)
+    seed_a = "https://site.test/a/"
+    seed_b = "https://site.test/b/"
+    seed_big = "https://site.test/big/"
+    with aioresponses() as m:
+        m.get(seed_a, body='<a href="/a/child">c</a>', content_type="text/html")
+        m.get(seed_big, body="x" * 100, content_type="text/html")
+        m.get(seed_b, body="<p>b</p>", content_type="text/html")
+        result = await ds.crawl(
+            [seed_a, seed_big, seed_b], obey_robots=False, delay=0, max_pages=1, max_depth=0
+        )
+    assert [p.url for p in result.pages] == [seed_a]
+    assert result.unvisited == 2
+
+    with aioresponses() as m:
+        m.get(seed_big, body="x" * 100, content_type="text/html")
+        big_res = await ds.crawl([seed_big], obey_robots=False, delay=0, max_depth=0)
+    assert big_res.pages == []
+    assert [(s.url, s.stage) for s in big_res.skipped] == [(seed_big, "limit")]
+
+
+def test_short_reason_truncates_and_falls_back_to_exception_type():
+    assert ds._short_reason(TimeoutError()) == "TimeoutError"
+    long_reason = ds._short_reason("x " * 150)
+    assert len(long_reason) == ds.MAX_SKIP_REASON_CHARS
+    assert long_reason.endswith("...")
