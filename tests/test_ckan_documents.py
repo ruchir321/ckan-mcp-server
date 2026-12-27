@@ -214,6 +214,9 @@ def test_split_sections_chunks_long_bodies():
         " ".join(f"word{i}" for i in range(450)),
         # Single unbroken token with no whitespace
         "x" * 3500,
+        # Multi-byte Unicode CJK and astral emoji runs without spaces
+        "中" * 2500,
+        "😀" * 2500,
     ],
 )
 def test_emit_sections_never_exceeds_max_section_chars(body):

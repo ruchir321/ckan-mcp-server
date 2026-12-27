@@ -52,6 +52,18 @@ async def test_truncates_large_document_within_max_document_chars():
     assert result.endswith("...[Content truncated due to length]...")
 
 
+async def test_truncates_at_notice_length_boundary_without_cliff():
+    big_html = f"<html><body><p>{'a' * 50_000}</p></body></html>"
+    # Notice with returned=0 and total=50000 is 159 chars; every limit >= 159 must stay <= limit.
+    for limit in (159, 160, 161, 162, 168, 169, 170):
+        with aioresponses() as m:
+            m.get(URL, status=200, body=big_html, content_type="text/html")
+            result = await server.ckan_read_web_document(url=URL, max_chars=limit)
+        assert len(result) <= limit, f"limit={limit} produced {len(result)} chars"
+        assert "total_chars" in result
+        assert result.endswith("...[Content truncated due to length]...")
+
+
 async def test_failed_fetch_returns_error_string():
     with aioresponses() as m:
         m.get(URL, status=404)

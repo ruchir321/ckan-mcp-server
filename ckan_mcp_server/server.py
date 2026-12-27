@@ -24,6 +24,7 @@ MAX_DOCUMENT_CHARS = 30000
 MAX_DOCS_RESPONSE_CHARS = 60000
 MAX_SEARCH_RESPONSE_CHARS = 30000
 MAX_ECHOED_QUERY_CHARS = 1000
+MAX_METADATA_LIST_CHARS = 4000
 MAX_SEARCH_RESULTS = 10
 DEFAULT_DATASTORE_LIMIT = 20
 SEARCH_NOTES_CHARS = 300
@@ -174,45 +175,123 @@ def _fit_text_to_json_budget(text: str, max_json_chars: int) -> str:
     return text[:lo]
 
 
-def _trim_coverage_to_budget(envelope: dict[str, Any], max_chars: int) -> None:
+def _trim_list_field_to_budget(
+    envelope: dict[str, Any],
+    container: dict[str, Any],
+    list_key: str,
+    flag_key: str,
+    max_chars: int,
+    *,
+    min_list_chars: int = 0,
+) -> None:
+    """Trim a list field in-place via binary search so `envelope` fits within `max_chars`.
+
+    When `min_list_chars > 0`, stops trimming before shrinking the list's serialized
+    JSON representation below `min_list_chars`. Reverts if adding the truncation flag
+    does not reduce total serialized length.
+    """
+    items = container.get(list_key)
+    if not isinstance(items, list) or not items:
+        return
+    orig_len = _json_len(envelope)
+    if orig_len <= max_chars:
+        return
+    if min_list_chars > 0 and _json_len(items) <= min_list_chars:
+        return
+
+    orig_items = list(items)
+    had_flag = flag_key in container
+
+    min_keep = 0
+    if min_list_chars > 0:
+        lo_m, hi_m = 0, len(orig_items)
+        while lo_m < hi_m:
+            mid = (lo_m + hi_m + 1) // 2
+            if _json_len(orig_items[:mid]) <= min_list_chars:
+                lo_m = mid
+            else:
+                hi_m = mid - 1
+        min_keep = lo_m
+        if min_keep == len(orig_items):
+            return
+
+    container[flag_key] = True
+    items[:] = orig_items[:min_keep]
+    if _json_len(envelope) > max_chars:
+        best = min_keep
+    else:
+        lo, hi = min_keep, len(orig_items)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            items[:] = orig_items[:mid]
+            if _json_len(envelope) <= max_chars:
+                lo = mid
+            else:
+                hi = mid - 1
+        best = lo
+    items[:] = orig_items[:best]
+
+    if best == len(orig_items) or _json_len(envelope) >= orig_len:
+        items[:] = orig_items
+        if not had_flag:
+            container.pop(flag_key, None)
+
+
+def _trim_coverage_to_budget(
+    envelope: dict[str, Any], max_chars: int, *, min_list_chars: int = 0
+) -> None:
     """Trim skipped_urls list in-place if needed so `envelope` fits within `max_chars`."""
     coverage = envelope.get("coverage")
-    if not isinstance(coverage, dict):
-        return
-    skipped_urls = coverage.get("skipped_urls")
-    if not isinstance(skipped_urls, list) or not skipped_urls:
-        return
-    orig_len = _json_len(envelope)
-    if orig_len <= max_chars:
-        return
-    orig_skipped = list(skipped_urls)
-    had_flag = "skipped_urls_truncated" in coverage
-    coverage["skipped_urls_truncated"] = True
-    while skipped_urls and _json_len(envelope) > max_chars:
-        skipped_urls.pop()
-    if _json_len(envelope) >= orig_len:
-        skipped_urls[:] = orig_skipped
-        if not had_flag:
-            coverage.pop("skipped_urls_truncated", None)
+    if isinstance(coverage, dict):
+        _trim_list_field_to_budget(
+            envelope,
+            coverage,
+            "skipped_urls",
+            "skipped_urls_truncated",
+            max_chars,
+            min_list_chars=min_list_chars,
+        )
 
 
-def _trim_seeds_to_budget(envelope: dict[str, Any], max_chars: int) -> None:
+def _trim_seeds_to_budget(
+    envelope: dict[str, Any], max_chars: int, *, min_list_chars: int = 0
+) -> None:
     """Trim seed_urls list in-place if needed so `envelope` fits within `max_chars`."""
-    seed_urls = envelope.get("seed_urls")
-    if not isinstance(seed_urls, list) or not seed_urls:
+    _trim_list_field_to_budget(
+        envelope,
+        envelope,
+        "seed_urls",
+        "seed_urls_truncated",
+        max_chars,
+        min_list_chars=min_list_chars,
+    )
+
+
+def _trim_envelope_lists_to_budget(
+    envelope: dict[str, Any], max_chars: int, *, min_list_chars: int = 0
+) -> None:
+    """Trim the larger of seed_urls and skipped_urls first to fit within `max_chars`."""
+    if _json_len(envelope) <= max_chars:
         return
-    orig_len = _json_len(envelope)
-    if orig_len <= max_chars:
-        return
-    orig_seeds = list(seed_urls)
-    had_flag = "seed_urls_truncated" in envelope
-    envelope["seed_urls_truncated"] = True
-    while seed_urls and _json_len(envelope) > max_chars:
-        seed_urls.pop()
-    if _json_len(envelope) >= orig_len:
-        seed_urls[:] = orig_seeds
-        if not had_flag:
-            envelope.pop("seed_urls_truncated", None)
+    seeds = envelope.get("seed_urls")
+    coverage = envelope.get("coverage")
+    skipped = coverage.get("skipped_urls") if isinstance(coverage, dict) else None
+    seeds_size = _json_len(seeds) if isinstance(seeds, list) and seeds else 0
+    skipped_size = _json_len(skipped) if isinstance(skipped, list) and skipped else 0
+    order = (
+        (_trim_seeds_to_budget, _trim_coverage_to_budget)
+        if seeds_size > skipped_size
+        else (_trim_coverage_to_budget, _trim_seeds_to_budget)
+    )
+    if min_list_chars == 0:
+        for trimmer in order:
+            trimmer(envelope, max_chars, min_list_chars=MAX_METADATA_LIST_CHARS)
+            if _json_len(envelope) <= max_chars:
+                return
+    for trimmer in order:
+        trimmer(envelope, max_chars, min_list_chars=min_list_chars)
+        if _json_len(envelope) <= max_chars:
+            return
 
 
 def _trim_query_to_budget(envelope: dict[str, Any], max_chars: int) -> None:
@@ -235,8 +314,7 @@ def _trim_search_envelope_to_budget(envelope: dict[str, Any], max_chars: int) ->
         envelope["query"] = _fit_text_to_json_budget(query, MAX_ECHOED_QUERY_CHARS)
         if _json_len(envelope) <= max_chars:
             return
-    _trim_coverage_to_budget(envelope, max_chars)
-    _trim_seeds_to_budget(envelope, max_chars)
+    _trim_envelope_lists_to_budget(envelope, max_chars)
     _trim_query_to_budget(envelope, max_chars)
 
 
@@ -439,10 +517,18 @@ async def ckan_read_web_document(url: str, max_chars: int = MAX_DOCUMENT_CHARS) 
             "Use ckan_search_dataset_docs(dataset_id, query) for specific passages.]\n"
             "...[Content truncated due to length]..."
         )
-        probe = notice_template.format(returned=limit, total=total_chars)
-        take = limit - len(probe) if limit > len(probe) else limit
-        notice = notice_template.format(returned=take, total=total_chars)
-        return md[:take] + notice
+        min_notice = notice_template.format(returned=0, total=total_chars)
+        if limit >= len(min_notice):
+            take = limit - len(min_notice)
+            while (
+                take > 0
+                and take + len(notice_template.format(returned=take, total=total_chars)) > limit
+            ):
+                take -= 1
+            notice = notice_template.format(returned=take, total=total_chars)
+            return md[:take] + notice
+        notice = notice_template.format(returned=limit, total=total_chars)
+        return md[:limit] + notice
     return md
 
 
@@ -571,19 +657,29 @@ async def ckan_fetch_dataset_docs(
         "note": note_text,
     }
     if _json_len(result) > MAX_DOCS_RESPONSE_CHARS:
-        pages_only = {
+        pages_probe = {
             **result,
-            "seed_urls": [],
-            "coverage": {**coverage, "skipped_urls": []},
+            "seed_urls": (
+                result["seed_urls"]
+                if _json_len(result["seed_urls"]) <= MAX_METADATA_LIST_CHARS
+                else []
+            ),
+            "coverage": {
+                **coverage,
+                "skipped_urls": (
+                    coverage["skipped_urls"]
+                    if _json_len(coverage["skipped_urls"]) <= MAX_METADATA_LIST_CHARS
+                    else []
+                ),
+            },
         }
-        while out_pages and _json_len(pages_only) > MAX_DOCS_RESPONSE_CHARS:
+        while out_pages and _json_len(pages_probe) > MAX_DOCS_RESPONSE_CHARS:
             out_pages.pop()
         orig_skipped = list(coverage["skipped_urls"])
         had_skip_flag = "skipped_urls_truncated" in coverage
         orig_seeds = list(result["seed_urls"])
         had_seed_flag = "seed_urls_truncated" in result
-        _trim_coverage_to_budget(result, MAX_DOCS_RESPONSE_CHARS)
-        _trim_seeds_to_budget(result, MAX_DOCS_RESPONSE_CHARS)
+        _trim_envelope_lists_to_budget(result, MAX_DOCS_RESPONSE_CHARS)
         if _json_len(result) > MAX_DOCS_RESPONSE_CHARS and out_pages:
             coverage["skipped_urls"][:] = orig_skipped
             if not had_skip_flag:
@@ -593,8 +689,23 @@ async def ckan_fetch_dataset_docs(
                 result.pop("seed_urls_truncated", None)
             while out_pages and _json_len(result) > MAX_DOCS_RESPONSE_CHARS:
                 out_pages.pop()
-            _trim_coverage_to_budget(result, MAX_DOCS_RESPONSE_CHARS)
-            _trim_seeds_to_budget(result, MAX_DOCS_RESPONSE_CHARS)
+            _trim_envelope_lists_to_budget(result, MAX_DOCS_RESPONSE_CHARS)
+
+    if out_pages:
+        wanted_text_chars = 0
+        for p, _entry in zip(crawl_result.pages, out_pages, strict=False):
+            if not p.text:
+                continue
+            wanted_text_chars += _json_len(p.text[:MAX_DOCUMENT_CHARS]) - 2
+            if len(p.text) <= MAX_DOCUMENT_CHARS:
+                wanted_text_chars += 1
+            if wanted_text_chars >= MAX_DOCS_RESPONSE_CHARS:
+                break
+        if wanted_text_chars > 0:
+            target_envelope = max(0, MAX_DOCS_RESPONSE_CHARS - wanted_text_chars)
+            _trim_envelope_lists_to_budget(
+                result, target_envelope, min_list_chars=MAX_METADATA_LIST_CHARS
+            )
 
     remaining = max(0, MAX_DOCS_RESPONSE_CHARS - _json_len(result))
     for p, entry in zip(crawl_result.pages, out_pages, strict=False):
@@ -665,20 +776,38 @@ async def ckan_search_dataset_docs(
         item = {"url": s.url, "heading": s.heading, "text": s.text}
         result["results"].append(item)
         if _json_len(result) > MAX_SEARCH_RESPONSE_CHARS:
+            orig_query = result["query"]
+            orig_seeds = list(result["seed_urls"])
+            had_seed_flag = "seed_urls_truncated" in result
+            coverage = result["coverage"]
+            orig_skipped = list(coverage["skipped_urls"])
+            had_skip_flag = "skipped_urls_truncated" in coverage
+            had_truncated = "truncated" in result
+
             if (
                 isinstance(result["query"], str)
                 and _json_len(result["query"]) > MAX_ECHOED_QUERY_CHARS
             ):
-                orig_query = result["query"]
-                had_truncated = "truncated" in result
                 result["query"] = _fit_text_to_json_budget(orig_query, MAX_ECHOED_QUERY_CHARS)
                 result["truncated"] = True
-                if _json_len(result) <= MAX_SEARCH_RESPONSE_CHARS:
-                    truncated = True
-                    continue
-                result["query"] = orig_query
-                if not had_truncated:
-                    result.pop("truncated", None)
+            if _json_len(result) > MAX_SEARCH_RESPONSE_CHARS:
+                result["truncated"] = True
+                _trim_envelope_lists_to_budget(
+                    result, MAX_SEARCH_RESPONSE_CHARS, min_list_chars=MAX_METADATA_LIST_CHARS
+                )
+            if _json_len(result) <= MAX_SEARCH_RESPONSE_CHARS:
+                truncated = True
+                continue
+
+            result["query"] = orig_query
+            result["seed_urls"][:] = orig_seeds
+            if not had_seed_flag:
+                result.pop("seed_urls_truncated", None)
+            coverage["skipped_urls"][:] = orig_skipped
+            if not had_skip_flag:
+                coverage.pop("skipped_urls_truncated", None)
+            if not had_truncated:
+                result.pop("truncated", None)
             result["results"].pop()
             truncated = True
             break
