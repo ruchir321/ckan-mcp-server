@@ -266,6 +266,173 @@ def test_first_heading_strips_markdown_links():
     assert ds._first_heading("# [RentSafeTO](https://toronto.ca)\n\ntext") == "RentSafeTO"
 
 
+def test_stem_and_spelling_normalization():
+    assert ds._stem_token("revocation") == ds._stem_token("revoke")
+    assert ds._stem_token("registrations") == ds._stem_token("register")
+    assert ds._stem_token("registered") == ds._stem_token("register")
+    assert ds._stem_token("registering") == ds._stem_token("register")
+    assert ds._stem_token("evaluated") == ds._stem_token("evaluation")
+    assert ds._stem_token("evaluating") == ds._stem_token("evaluate")
+    assert ds._stem_token("applied") == ds._stem_token("apply")
+    assert ds._stem_token("application") == ds._stem_token("apply")
+    assert ds._stem_token("violated") == ds._stem_token("violation")
+    assert ds._stem_token("operating") == ds._stem_token("operator")
+    assert ds._stem_token("located") == ds._stem_token("location")
+    assert ds._stem_token("administered") == ds._stem_token("administration")
+    assert ds._stem_token("offences") == ds._stem_token("offenses")
+    assert ds._stem_token("licences") == ds._stem_token("license")
+    assert ds._stem_token("storeys") == ds._stem_token("story")
+    assert ds._stem_token("cancelled") == ds._stem_token("cancellation")
+    # Guard against 4-letter silent-e collisions (rate vs rat).
+    assert ds._stem_token("rate") != ds._stem_token("rat")
+
+
+def test_stem_token_handles_ication_guards_case_and_canadian_spelling():
+    # -fication / -pplication still map to -y verbs.
+    assert ds._stem_token("notification") == ds._stem_token("notify")
+    assert ds._stem_token("certification") == ds._stem_token("certify")
+    assert ds._stem_token("specification") == ds._stem_token("specify")
+    assert ds._stem_token("verification") == ds._stem_token("verify")
+    assert ds._stem_token("modification") == ds._stem_token("modify")
+    assert ds._stem_token("application") == ds._stem_token("apply")
+
+    # -icate verbs must align with -ication nouns rather than corrupting to -y.
+    assert ds._stem_token("communication") == ds._stem_token("communicate")
+    assert ds._stem_token("indication") == ds._stem_token("indicate")
+    assert ds._stem_token("authentication") == ds._stem_token("authenticate")
+    assert ds._stem_token("adjudication") == ds._stem_token("adjudicate")
+    assert ds._stem_token("publication") == ds._stem_token("public")
+
+    # Short / suffix-only tokens must not collapse to empty or single-letter stems.
+    assert ds._stem_token("ication") != "y"
+    assert ds._stem_token("istration") != "ist"
+    assert ds._stem_token("") == ""
+    assert ds._stem_token("a") == "a"
+    assert ds._stem_token("950") == "950"
+
+    # Case-insensitive stemming and Canadian/hyphenated spelling alignment.
+    assert ds._stem_token("Revocation") == ds._stem_token("revoke")
+    assert ds._stem_token("kilometres") == ds._stem_token("kilometers")
+    assert ds._tokenize("non-compliance") == ds._tokenize("noncompliance")
+
+
+def test_tokenize_normalizes_unicode_ligatures_hyphens_and_codes():
+    # NFD decomposed accents and NFC composed accents produce identical tokens.
+    assert ds._tokenize("cafe\u0301") == ds._tokenize("café")
+    assert ds._tokenize("re\u0301sume\u0301") == ds._tokenize("résumé")
+    assert len(ds._tokenize("re\u0301sume\u0301")) == 1
+
+    # PDF compatibility ligatures normalize to ASCII letters.
+    assert ds._tokenize("of\ufb01cial \ufb01ne \ufb02oor") == ds._tokenize("official fine floor")
+
+    # Unicode hyphens normalize to ASCII hyphen so codes and compounds match.
+    assert ds._tokenize("950\u201116") == ds._tokenize("950-16")
+    assert ds._tokenize("by\u2011law") == ds._tokenize("bylaw")
+
+    # Alphanumeric hyphenated codes keep both the full code and its parts.
+    assert "950-16a" in ds._tokenize("950-16A")
+    assert "m5v-2t6" in ds._tokenize("M5V-2T6")
+    assert "f-16a" in ds._tokenize("F-16A")
+    assert "str-0000-xxxxxx" in ds._tokenize("STR-0000-XXXXXX")
+
+
+def test_rank_sections_prefers_exact_matches_over_synonym_only_matches():
+    pages = [
+        Page(
+            "u",
+            "Rules",
+            (
+                "# Revocation\nThe municipality may revoke a permit for violations.\n"
+                "# Cancellation\nAn applicant may cancel a permit before issue.\n"
+            ),
+            "html",
+        )
+    ]
+    hits = ds.rank_sections(pages, "cancel permit", k=2)
+    assert len(hits) == 2
+    assert hits[0].heading == "Cancellation"
+    assert hits[1].heading == "Revocation"
+
+
+def test_synonym_expansion_prevents_self_matches_duplicates_and_score_inflation():
+    # No self-matches or stopwords inside the synonym index.
+    for stem, syns in ds._SYNONYM_INDEX.items():
+        assert stem not in syns
+        assert not (set(syns) & ds._STOPWORDS)
+
+    # Deduplicated direct terms, no synonym duplicating a direct term, and single
+    # assignment for synonyms shared across query terms (e.g. "remit").
+    direct, syn_groups = ds._expand_query("cancel cancel revoke")
+    assert direct == ("cancel", "revok")
+    flat_syns = [s for g in syn_groups for s in g]
+    assert "cancel" not in flat_syns and "revok" not in flat_syns
+    assert len(flat_syns) == len(set(flat_syns))
+
+    _, tax_owe_groups = ds._expand_query("tax owe")
+    tax_owe_flat = [s for g in tax_owe_groups for s in g]
+    assert tax_owe_flat.count("remit") == 1
+
+    # Multiple synonyms of one query term must not inflate past an exact match.
+    pages = [
+        Page(
+            "u",
+            "Rules",
+            (
+                "# Exact Rule\nThis section explains the municipal rule.\n"
+                "# Synonym Soup\n"
+                "Bylaw regulation requirement standard provision ordinance apply here.\n"
+                "# Filler 1\nParking permits and transit passes.\n"
+                "# Filler 2\nWater billing and sewer lines.\n"
+                "# Filler 3\nLibrary cards and community centers.\n"
+            ),
+            "html",
+        )
+    ]
+    hits = ds.rank_sections(pages, "rule", k=5)
+    assert [h.heading for h in hits[:2]] == ["Exact Rule", "Synonym Soup"]
+
+    # Tiny-corpus overlap fallback also preserves exact-match priority over synonym soup.
+    tiny = [
+        Page(
+            "u",
+            "Rules",
+            (
+                "# Exact Rule\nMunicipal rule applies.\n"
+                "# Synonym Soup\n"
+                "Bylaw bylaw regulation requirement standard provision ordinance apply.\n"
+            ),
+            "html",
+        )
+    ]
+    tiny_hits = ds.rank_sections(tiny, "rule", k=2)
+    assert [h.heading for h in tiny_hits] == ["Exact Rule", "Synonym Soup"]
+
+    # Unrelated natural-language query with stopwords does not return false positives.
+    assert ds.rank_sections(pages, "how do I bake a chocolate cake in the oven", k=5) == []
+
+    # All-stopword query (e.g. month "May") falls back to direct token matching.
+    may_page = [Page("u", "Census", "# Reference\nAdministered in May.", "html")]
+    assert len(ds.rank_sections(may_page, "May", k=3)) == 1
+
+
+def test_bm25_scores_never_uses_negative_idf_floor_on_shared_vocabulary_corpus():
+    # Common terms a..e appear in >50% of docs; negative IDF floor previously made
+    # doc 0 (matching all 6 query terms) score negative and drop behind doc 1.
+    corpus = [
+        ["a", "b", "c", "d", "e", "y"],
+        ["y"],
+        ["a", "b", "c", "d", "e", "z"],
+        ["a", "b", "c", "d", "e", "w"],
+        ["a", "b", "c", "d", "e", "v"],
+    ]
+    scores = ds._bm25_scores(corpus, ["a", "b", "c", "d", "e", "y"])
+    assert all(s >= 0.0 for s in scores)
+    assert scores[0] > 0.0
+    assert scores[1] > 0.0
+    assert ds._bm25_scores([], ["a"]) == []
+    assert ds._bm25_scores([[]], ["a"]) == [0.0]
+
+
 def test_rank_sections_returns_relevant_section():
     pages = [
         Page("u1", "Standards", "# Heating\nLandlords must provide heat between months.", "html"),
